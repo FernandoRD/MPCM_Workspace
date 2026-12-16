@@ -5,6 +5,7 @@ mod crypto;
 mod database;
 mod rate_limit;
 mod rdp;
+mod remote_target;
 mod session_bootstrap;
 mod sftp;
 mod ssh;
@@ -160,6 +161,12 @@ pub fn run() {
             sync::sync_custom_pull,
             updates::check_for_updates,
         ])
-        .run(tauri::generate_context!())
-        .expect("Erro ao inicializar MPCM Workspace");
+        .build(tauri::generate_context!())
+        .expect("Erro ao inicializar MPCM Workspace")
+        .run(|_app, event| {
+            // Chaves temporárias de terminais externos ainda no TTL de 120 s não sobrevivem ao app.
+            if let tauri::RunEvent::Exit = event {
+                system_terminal::cleanup_old_temp_keys();
+            }
+        });
 }

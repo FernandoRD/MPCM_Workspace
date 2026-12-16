@@ -354,7 +354,7 @@ function validateSettings(value: unknown, path: string): PortableSyncSettings {
       multimon: boolean(rdp?.multimon, `${path}.rdp.multimon`) ?? false,
       clipboard: boolean(rdp?.clipboard, `${path}.rdp.clipboard`) ?? true,
       audioMode: oneOf(rdp?.audioMode, `${path}.rdp.audioMode`, ["redirect", "remote", "disabled"] as const) ?? "redirect",
-      certificateMode: oneOf(rdp?.certificateMode, `${path}.rdp.certificateMode`, ["ignore", "strict"] as const) ?? "ignore",
+      certificateMode: oneOf(rdp?.certificateMode, `${path}.rdp.certificateMode`, ["ignore", "strict"] as const) ?? "strict",
       internalClientPerformance: {
         wallpaper: boolean(performance?.wallpaper, `${path}.rdp.internalClientPerformance.wallpaper`) ?? false,
         fullWindowDrag: boolean(performance?.fullWindowDrag, `${path}.rdp.internalClientPerformance.fullWindowDrag`) ?? false,

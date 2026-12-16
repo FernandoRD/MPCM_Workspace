@@ -121,7 +121,7 @@ mod tests {
     #[test]
     fn test_generate_and_verify() {
         // Segredo de teste em Base32
-        let secret = "JBSWY3DPEHPK3PXP";
+        let secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
         let result = generate_totp_code(secret.to_string(), None).expect("deve gerar código");
         assert_eq!(result.code.len(), 6);
         assert!(result.remaining_seconds <= 30);

@@ -8,6 +8,26 @@ use crate::AppState;
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// Prefixo estável que o frontend usa para distinguir "remoto inexistente" de
+/// outras falhas (src/lib/sync.ts `isRemoteNotFoundError`). Não traduzir.
+const SYNC_REMOTE_NOT_FOUND: &str = "SYNC_REMOTE_NOT_FOUND";
+
+/// Mensagem de erro HTTP. Em 404 devolve só o prefixo estável e o status: o corpo
+/// não entra para que nada nele seja confundido com o marcador.
+fn http_error(label: &str, status: reqwest::StatusCode, body: &str) -> String {
+    if status == reqwest::StatusCode::NOT_FOUND {
+        format!("{SYNC_REMOTE_NOT_FOUND}: {label} {status}")
+    } else {
+        http_error_unmarked(label, status, body)
+    }
+}
+
+/// Erro HTTP sem o marcador, para quando já se sabe que o remoto existe
+/// (ex.: 404 no raw_url de um vault.json presente e truncado no Gist).
+fn http_error_unmarked(label: &str, status: reqwest::StatusCode, body: &str) -> String {
+    format!("{label} {status}: {body}")
+}
+
 // ── Helpers AWS Signature V4 ─────────────────────────────────────────────────
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -119,7 +139,7 @@ pub async fn sync_gist_push(
     let status = resp.status();
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
-        return Err(format!("GitHub API {status}: {text}"));
+        return Err(http_error("GitHub API", status, &text));
     }
 
     let data: serde_json::Value = resp
@@ -156,7 +176,7 @@ pub async fn sync_gist_pull(state: State<'_, AppState>, token: String, gist_id: 
     let status = resp.status();
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
-        return Err(format!("GitHub API {status}: {text}"));
+        return Err(http_error("GitHub API", status, &text));
     }
 
     let data: serde_json::Value = resp
@@ -166,7 +186,7 @@ pub async fn sync_gist_pull(state: State<'_, AppState>, token: String, gist_id: 
 
     let file = &data["files"]["vault.json"];
     if file.is_null() {
-        return Err("Arquivo vault.json não encontrado no Gist. Sincronize primeiro a partir do dispositivo de origem.".to_string());
+        return Err(format!("{SYNC_REMOTE_NOT_FOUND}: vault.json ausente no Gist"));
     }
 
     // Se o conteúdo não estiver truncado, retorna diretamente
@@ -192,7 +212,8 @@ pub async fn sync_gist_pull(state: State<'_, AppState>, token: String, gist_id: 
     let raw_status = raw_resp.status();
     if !raw_status.is_success() {
         let text = raw_resp.text().await.unwrap_or_default();
-        return Err(format!("GitHub raw {raw_status}: {text}"));
+        // vault.json existe no Gist: 404 aqui não autoriza tratar o remoto como inexistente.
+        return Err(http_error_unmarked("GitHub raw", raw_status, &text));
     }
 
     raw_resp
@@ -239,7 +260,7 @@ pub async fn sync_webdav_push(
     let status = resp.status();
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
-        return Err(format!("WebDAV {status}: {text}"));
+        return Err(http_error("WebDAV", status, &text));
     }
 
     Ok(())
@@ -277,7 +298,7 @@ pub async fn sync_webdav_pull(
     let status = resp.status();
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
-        return Err(format!("WebDAV {status}: {text}"));
+        return Err(http_error("WebDAV", status, &text));
     }
 
     resp.text()
@@ -347,7 +368,7 @@ pub async fn sync_s3_push(
     let status = resp.status();
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
-        return Err(format!("S3 {status}: {text}"));
+        return Err(http_error("S3", status, &text));
     }
 
     Ok(())
@@ -388,7 +409,7 @@ pub async fn sync_s3_pull(
     let status = resp.status();
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
-        return Err(format!("S3 {status}: {text}"));
+        return Err(http_error("S3", status, &text));
     }
 
     resp.text()
@@ -421,7 +442,7 @@ pub async fn sync_custom_push(state: State<'_, AppState>, url: String, payload_j
     let status = resp.status();
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
-        return Err(format!("Custom endpoint {status}: {text}"));
+        return Err(http_error("Custom endpoint", status, &text));
     }
 
     Ok(())
@@ -448,7 +469,7 @@ pub async fn sync_custom_pull(state: State<'_, AppState>, url: String) -> Result
     let status = resp.status();
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
-        return Err(format!("Custom endpoint {status}: {text}"));
+        return Err(http_error("Custom endpoint", status, &text));
     }
 
     resp.text()
@@ -496,4 +517,27 @@ fn build_client() -> Result<Client, String> {
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| format!("Falha ao criar cliente HTTP: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_error_marks_only_404_as_remote_not_found() {
+        let not_found = http_error("S3", reqwest::StatusCode::NOT_FOUND, "<Error>NoSuchKey</Error>");
+        assert!(not_found.starts_with("SYNC_REMOTE_NOT_FOUND: "));
+        assert!(!not_found.contains("NoSuchKey"));
+
+        let forbidden = http_error("S3", reqwest::StatusCode::FORBIDDEN, "404 Not Found");
+        assert!(!forbidden.starts_with(SYNC_REMOTE_NOT_FOUND));
+        assert_eq!(forbidden, "S3 403 Forbidden: 404 Not Found");
+    }
+
+    #[test]
+    fn http_error_unmarked_never_marks_remote_not_found() {
+        let raw = http_error_unmarked("GitHub raw", reqwest::StatusCode::NOT_FOUND, "Not Found");
+        assert!(!raw.starts_with(SYNC_REMOTE_NOT_FOUND));
+        assert_eq!(raw, "GitHub raw 404 Not Found: Not Found");
+    }
 }

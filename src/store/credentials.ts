@@ -8,6 +8,8 @@ import { v4 as uuidv4 } from "uuid";
 interface CredentialsStore {
   credentials: Credential[];
   initialized: boolean;
+  /** true se o último init falhou: a lista vazia não reflete o banco e não pode ser publicada. */
+  loadError: boolean;
   init: () => Promise<void>;
   addCredential: (data: Omit<Credential, "id" | "createdAt" | "updatedAt">) => string;
   updateCredential: (id: string, data: Partial<Omit<Credential, "id" | "createdAt" | "updatedAt">>) => void;
@@ -18,6 +20,7 @@ interface CredentialsStore {
 export const useCredentialsStore = create<CredentialsStore>()((set, get) => ({
   credentials: [],
   initialized: false,
+  loadError: false,
 
   init: async () => {
     try {
@@ -35,7 +38,7 @@ export const useCredentialsStore = create<CredentialsStore>()((set, get) => ({
                 await invoke("db_save_credential", { credential });
               }
               localStorage.removeItem("ssh-vault-credentials");
-              set({ credentials: legacyCredentials, initialized: true });
+              set({ credentials: legacyCredentials, initialized: true, loadError: false });
               return;
             }
           } catch {
@@ -44,10 +47,10 @@ export const useCredentialsStore = create<CredentialsStore>()((set, get) => ({
         }
       }
 
-      set({ credentials, initialized: true });
+      set({ credentials, initialized: true, loadError: false });
     } catch (e) {
       logFrontendError("credentials.init", "Falha ao inicializar credentials store", e);
-      set({ initialized: true });
+      set({ initialized: true, loadError: true });
     }
   },
 

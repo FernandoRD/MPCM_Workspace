@@ -9,6 +9,8 @@ import { useSshKeysStore } from "@/store/sshKeys";
 import { useHostsStore } from "@/store/hosts";
 import { useCredentialsStore } from "@/store/credentials";
 import { SshKey } from "@/types";
+import { Modal } from "@/components/ui/Modal";
+import { describeHostKeyError, useHostKeyPrompt, withHostKeyTrust } from "@/lib/hostKeyTrust";
 import { Input } from "@/components/ui/Input";
 import { Textarea } from "@/components/ui/Textarea";
 import { Button } from "@/components/ui/Button";
@@ -85,6 +87,7 @@ export function SshKeyEditor() {
   const [deployForm, setDeployForm] = useState<DeployForm>({ host: "", port: "22", username: "", password: "" });
   const [deployStatus, setDeployStatus] = useState<DeployStatus>("idle");
   const [deployError, setDeployError] = useState<string | null>(null);
+  const { prompt: hostKeyPrompt, confirm: confirmHostKey, answer: answerHostKey } = useHostKeyPrompt();
 
   // Generate key state
   const [genKeyType, setGenKeyType] = useState<KeyType>("ed25519");
@@ -139,20 +142,22 @@ export function SshKeyEditor() {
     const sanitizedHost = deployForm.host.trim();
     const sanitizedUsername = deployForm.username.trim();
     if (!form.publicKeyContent?.trim() || !sanitizedHost || !sanitizedUsername) return;
+    const publicKeyContent = form.publicKeyContent.trim();
     setDeployStatus("deploying");
     setDeployError(null);
     try {
-      await invoke("ssh_copy_id", {
+      const port = parseInt(deployForm.port, 10) || 22;
+      await withHostKeyTrust(sanitizedHost, port, () => invoke("ssh_copy_id", {
         host: sanitizedHost,
-        port: parseInt(deployForm.port, 10) || 22,
+        port,
         username: sanitizedUsername,
         password: deployForm.password,
-        publicKeyContent: form.publicKeyContent.trim(),
-      });
+        publicKeyContent,
+      }), confirmHostKey);
       setDeployStatus("success");
     } catch (err) {
       setDeployStatus("error");
-      setDeployError(String(err));
+      setDeployError(describeHostKeyError(err, t));
     }
   };
 
@@ -545,6 +550,20 @@ export function SshKeyEditor() {
           </div>
         </div>
       </div>
+      <Modal open={!!hostKeyPrompt} onClose={() => hostKeyPrompt && answerHostKey(hostKeyPrompt, false)} title={t("terminal.hostKey.unknownTitle")} size="sm">
+        {hostKeyPrompt && (
+          <div className="space-y-3 text-sm">
+            <p>{t("terminal.hostKey.unknownDescription", { host: hostKeyPrompt.host, port: hostKeyPrompt.port })}</p>
+            <p className="text-xs text-[var(--text-muted)]">{t("terminal.hostKey.fingerprintLabel")}</p>
+            <code className="block break-all rounded bg-[var(--bg-primary)] p-2 text-xs">{hostKeyPrompt.fingerprint}</code>
+            <p className="text-xs text-[var(--text-muted)]">{t("terminal.hostKey.warning")}</p>
+            <div className="flex justify-end gap-2">
+              <Button variant="secondary" onClick={() => answerHostKey(hostKeyPrompt, false)}>{t("terminal.hostKey.reject")}</Button>
+              <Button onClick={() => answerHostKey(hostKeyPrompt, true)}>{t("terminal.hostKey.trustAndConnect")}</Button>
+            </div>
+          </div>
+        )}
+      </Modal>
     </div>
   );
 }

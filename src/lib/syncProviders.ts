@@ -6,6 +6,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { AppSettings } from "@/types";
 import i18n from "@/lib/i18n";
+import { isEmptyRemotePayload, isRemoteNotFoundError, parseSyncFile, SYNC_REMOTE_NOT_FOUND, SyncFile } from "@/lib/sync";
+
+/** 404 no PATCH do Gist configurado: o auto-sync avisa uma vez e pausa. */
+export class GistNotFoundOnPushError extends Error {}
 
 /**
  * Envia o payload para o provider configurado.
@@ -18,11 +22,21 @@ export async function pushToProvider(
   switch (sync.provider) {
     case "githubGist": {
       if (!sync.gist?.token) throw new Error(i18n.t("sync.errors.githubTokenMissing"));
-      const returnedId = await invoke<string>("sync_gist_push", {
-        token: sync.gist.token,
-        gistId: sync.gist.gistId ?? null,
-        payloadJson: payload,
-      });
+      let returnedId: string;
+      try {
+        returnedId = await invoke<string>("sync_gist_push", {
+          token: sync.gist.token,
+          gistId: sync.gist.gistId ?? null,
+          payloadJson: payload,
+        });
+      } catch (e) {
+        if (!isRemoteNotFoundError(e)) throw e;
+        // 404 no PATCH: o Gist configurado foi apagado ou o token não o enxerga.
+        if (sync.gist.gistId) throw new GistNotFoundOnPushError(i18n.t("sync.errors.gistNotFoundOnPush"));
+        // 404 no POST de criação não é "remoto inexistente": mostra o erro do backend sem o marcador.
+        const message = e instanceof Error ? e.message : String(e);
+        throw new Error(message.slice(SYNC_REMOTE_NOT_FOUND.length).replace(/^:\s*/, ""));
+      }
       // Só propaga o ID se foi criado agora (não existia antes)
       return !sync.gist.gistId ? returnedId : undefined;
     }
@@ -103,4 +117,20 @@ export async function pullFromProvider(sync: AppSettings["sync"]): Promise<strin
     default:
       throw new Error(i18n.t("sync.errors.providerMissing"));
   }
+}
+
+/**
+ * Lê e valida o arquivo remoto. `null` = remoto comprovadamente inexistente
+ * (erro com prefixo SYNC_REMOTE_NOT_FOUND do backend) ou trivialmente vazio.
+ * Qualquer outra falha (rede, 401/403, JSON/formato inválido) é lançada.
+ */
+export async function fetchRemoteSyncFile(sync: AppSettings["sync"]): Promise<SyncFile | null> {
+  let text: string;
+  try {
+    text = await pullFromProvider(sync);
+  } catch (e) {
+    if (isRemoteNotFoundError(e)) return null;
+    throw e;
+  }
+  return isEmptyRemotePayload(text) ? null : parseSyncFile(text);
 }

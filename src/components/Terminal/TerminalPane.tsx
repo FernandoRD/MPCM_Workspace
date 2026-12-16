@@ -10,6 +10,7 @@ import { useTranslation } from "react-i18next";
 import { useSettingsStore } from "@/store/settings";
 import { useSessionsStore } from "@/store/sessions";
 import { logFrontendError } from "@/lib/logger";
+import { describeHostKeyError } from "@/lib/hostKeyTrust";
 
 interface TerminalPaneProps {
   paneId: string;
@@ -325,7 +326,7 @@ export function TerminalPane({
           setPendingFingerprint(fingerprint);
           return;
         }
-        xtermRef.current?.writeln(`\r\n\x1b[1;31m${t("terminal.errorPrefix", { error: err })}\x1b[0m\r\n`);
+        xtermRef.current?.writeln(`\r\n\x1b[1;31m${t("terminal.errorPrefix", { error: describeHostKeyError(err, t) })}\x1b[0m\r\n`);
         onStatusChange(paneId, "error");
       });
     }

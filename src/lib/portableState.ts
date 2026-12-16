@@ -1,5 +1,14 @@
 import { AppSettings, Credential, HostEntry, SshKey } from "@/types";
 
+/** Objetos opcionais em profundidade; listas e mapas por id (`Record<string, …>`) ficam inteiros. */
+export type DeepPartial<T> = T extends readonly unknown[]
+  ? T
+  : T extends object
+    ? string extends keyof T
+      ? T
+      : { [K in keyof T]?: DeepPartial<T[K]> }
+    : T;
+
 export interface PortableSyncSettings {
   themeId: string;
   locale: string;
@@ -209,10 +218,20 @@ export function hydrateSshKeys(
   }));
 }
 
+export interface MergePortableSettingsOptions {
+  /**
+   * true apenas para ação local explícita do usuário (restore de backup): aceita
+   * destino/credenciais de sync e `rdp.certificateMode` do arquivo. No pull de
+   * sync (default) esses campos não são autenticados e só podem vir do estado local.
+   */
+  importSyncTarget?: boolean;
+}
+
 export function mergePortableSettings(
   current: AppSettings,
-  incoming?: Partial<PortableSyncSettings> | null,
-  secrets?: TransferSecretsPayload["settings"]
+  incoming?: DeepPartial<PortableSyncSettings> | null,
+  secrets?: TransferSecretsPayload["settings"],
+  { importSyncTarget = false }: MergePortableSettingsOptions = {}
 ): AppSettings {
   const nextGist =
     incoming?.sync?.gist || secrets?.sync?.gist || current.sync.gist
@@ -261,6 +280,9 @@ export function mergePortableSettings(
       ? {
           ...current.rdp,
           ...incoming.rdp,
+          certificateMode: importSyncTarget
+            ? incoming.rdp.certificateMode ?? current.rdp.certificateMode
+            : current.rdp.certificateMode,
           internalClientPerformance: {
             ...current.rdp.internalClientPerformance,
             ...incoming.rdp.internalClientPerformance,
@@ -277,25 +299,30 @@ export function mergePortableSettings(
           }
         : {}),
     },
-    sync: {
-      ...current.sync,
-      provider: incoming?.sync?.provider ?? current.sync.provider,
-      autoSync: incoming?.sync?.autoSync ?? current.sync.autoSync,
-      autoSyncIntervalMinutes:
-        incoming?.sync?.autoSyncIntervalMinutes ?? current.sync.autoSyncIntervalMinutes,
-      deletedHosts: incoming?.sync?.deletedHosts ?? current.sync.deletedHosts,
-      gist: nextGist,
-      s3: nextS3,
-      webdav: nextWebdav,
-      custom: nextCustom,
-    },
-    groups: incoming?.groups ?? current.groups,
-    productivity: incoming?.productivity
+    sync: importSyncTarget
       ? {
-          snippets: incoming.productivity.snippets,
-          tunnels: incoming.productivity.tunnels,
-          workspaces: incoming.productivity.workspaces,
+          ...current.sync,
+          provider: incoming?.sync?.provider ?? current.sync.provider,
+          autoSync: incoming?.sync?.autoSync ?? current.sync.autoSync,
+          autoSyncIntervalMinutes:
+            incoming?.sync?.autoSyncIntervalMinutes ?? current.sync.autoSyncIntervalMinutes,
+          deletedHosts: incoming?.sync?.deletedHosts ?? current.sync.deletedHosts,
+          gist: nextGist,
+          s3: nextS3,
+          webdav: nextWebdav,
+          custom: nextCustom,
         }
-      : current.productivity,
+      : {
+          // Metadados não autenticados não podem redirecionar o sync: só tombstones vêm do remoto.
+          ...current.sync,
+          deletedHosts: incoming?.sync?.deletedHosts ?? current.sync.deletedHosts,
+        },
+    groups: incoming?.groups ?? current.groups,
+    // Sublista ausente no arquivo (versão antiga) mantém a local; `[]` explícito substitui.
+    productivity: {
+      snippets: incoming?.productivity?.snippets ?? current.productivity.snippets,
+      tunnels: incoming?.productivity?.tunnels ?? current.productivity.tunnels,
+      workspaces: incoming?.productivity?.workspaces ?? current.productivity.workspaces,
+    },
   };
 }

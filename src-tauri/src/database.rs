@@ -1,6 +1,6 @@
 use keyring::{Entry, Error as KeyringError};
 use rand::Rng;
-use rusqlite::{params, Connection};
+use rusqlite::{config::DbConfig, params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -102,18 +102,67 @@ impl Database {
 
     pub fn open(data_dir: &PathBuf) -> Result<Self, String> {
         let key = Self::get_or_create_key(data_dir)?;
-        let db_path = data_dir.join("vault.db");
+        Self::open_with_key(&data_dir.join("vault.db"), &key)
+    }
 
-        match Self::try_open(&db_path, &key) {
+    fn open_with_key(db_path: &std::path::Path, key: &str) -> Result<Self, String> {
+        Self::open_with_key_using(db_path, key, |from, to| std::fs::rename(from, to))
+    }
+
+    /// `rename` é injetável só para os testes simularem falha parcial.
+    fn open_with_key_using(
+        db_path: &std::path::Path,
+        key: &str,
+        rename: impl Fn(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+    ) -> Result<Self, String> {
+        match Self::try_open(db_path, key) {
             Ok(db) => Ok(db),
-            Err(e) if e.contains("file is not a database") || e.contains("not a database") => {
-                // Arquivo incompatível (plain SQLite ou chave diferente) — apaga e recria
-                log::warn!("[mpcm-workspace] vault.db incompatível, recriando: {e}");
-                let _ = std::fs::remove_file(&db_path);
-                // Remove também o WAL e SHM se existirem
-                let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
-                let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
-                Self::try_open(&db_path, &key)
+            Err(e) if e.contains("not a database") => {
+                // Chave errada ou arquivo plain: nunca apaga. Preserva os arquivos
+                // renomeados e segue com um vault vazio para não travar a inicialização.
+                let suffix = format!(
+                    "unreadable-{}",
+                    chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ")
+                );
+                // -wal/-shm antes do vault.db: se o vault.db sumisse com o -wal ainda no
+                // lugar, o próximo boot criaria um banco vazio e o SQLite apagaria esse WAL.
+                let mut renamed: Vec<(PathBuf, PathBuf)> = Vec::new();
+                for path in [
+                    db_path.with_extension("db-wal"),
+                    db_path.with_extension("db-shm"),
+                    db_path.to_path_buf(),
+                ] {
+                    if !path.exists() {
+                        continue;
+                    }
+                    let mut backup = path.clone().into_os_string();
+                    backup.push(format!(".{suffix}"));
+                    let backup = PathBuf::from(backup);
+                    if let Err(err) = rename(&path, &backup) {
+                        let mut message = format!(
+                            "vault.db ilegível e não foi possível preservá-lo ({} -> {}): {err}",
+                            path.display(),
+                            backup.display()
+                        );
+                        // Desfaz o que já foi renomeado para não deixar o conjunto pela metade.
+                        for (original, moved) in renamed.iter().rev() {
+                            if let Err(undo) = rename(moved, original) {
+                                message.push_str(&format!(
+                                    "; falha ao restaurar {} -> {}: {undo}",
+                                    moved.display(),
+                                    original.display()
+                                ));
+                            }
+                        }
+                        log::error!("[mpcm-workspace] {message}");
+                        return Err(message);
+                    }
+                    renamed.push((path, backup));
+                }
+                log::warn!(
+                    "[mpcm-workspace] vault.db ilegível com a chave atual ({e}); arquivos preservados com sufixo .{suffix} e novo vault vazio criado"
+                );
+                Self::try_open(db_path, key)
             }
             Err(e) => Err(e),
         }
@@ -122,6 +171,11 @@ impl Database {
     fn try_open(db_path: &std::path::Path, key: &str) -> Result<Self, String> {
         let conn = Connection::open(db_path)
             .map_err(|e| format!("Falha ao abrir banco de dados: {e}"))?;
+
+        // Sem checkpoint no close enquanto a chave não foi validada: com chave errada o
+        // SQLite apagaria o -wal ao fechar, antes de `open_with_key` preservá-lo.
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .map_err(|e| format!("Falha ao configurar banco de dados: {e}"))?;
 
         // Define a chave de criptografia do SQLCipher
         conn.execute_batch(&format!(
@@ -135,6 +189,8 @@ impl Database {
             .map_err(|e| format!("Falha ao configurar WAL: {e}"))?;
 
         Self::migrate(&conn)?;
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)
+            .map_err(|e| format!("Falha ao configurar banco de dados: {e}"))?;
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -1073,5 +1129,127 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM connection_logs", [], |row| row.get(0))
             .unwrap();
         assert_eq!(log_count, 1);
+    }
+
+    #[test]
+    fn wrong_key_rolls_back_renames_when_preserving_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "mpcm-vault-rollback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("vault.db");
+        drop(Database::try_open(&db_path, "chave-original").unwrap());
+        let db_bytes = std::fs::read(&db_path).unwrap();
+        std::fs::write(db_path.with_extension("db-wal"), b"wal-sentinel").unwrap();
+        std::fs::write(db_path.with_extension("db-shm"), b"shm-sentinel").unwrap();
+        let listing = || {
+            let mut names: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = listing();
+
+        // Falha no 2º rename (-shm) e no vault.db: o -wal já movido deve voltar.
+        for fail_on in ["vault.db-shm", "vault.db"] {
+            let result = Database::open_with_key_using(&db_path, "chave-errada", |from, to| {
+                if from.file_name().unwrap() == fail_on {
+                    Err(std::io::Error::other("falha simulada"))
+                } else {
+                    std::fs::rename(from, to)
+                }
+            });
+            assert!(result.is_err(), "não deve abrir vault novo após falha ({fail_on})");
+            assert_eq!(listing(), before, "arquivos renomeados parcialmente ({fail_on})");
+            assert_eq!(std::fs::read(&db_path).unwrap(), db_bytes);
+            // -shm é reescrito pelo próprio SQLite ao abrir; a listagem já garante que continua no lugar.
+            assert_eq!(
+                std::fs::read(db_path.with_extension("db-wal")).unwrap(),
+                b"wal-sentinel"
+            );
+        }
+
+        // Falha no -wal (primeiro): nada é renomeado e o vault.db fica intacto.
+        let result = Database::open_with_key_using(&db_path, "chave-errada", |_, _| {
+            Err(std::io::Error::other("falha simulada"))
+        });
+        assert!(result.is_err());
+        assert_eq!(listing(), before);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn wrong_key_preserves_vault_files_instead_of_deleting() {
+        let dir = std::env::temp_dir().join(format!(
+            "mpcm-vault-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("vault.db");
+
+        {
+            let db = Database::try_open(&db_path, "chave-original").unwrap();
+            db.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO settings (key, value) VALUES ('marker', 'preservado')",
+                    [],
+                )
+                .unwrap();
+        }
+        // Sentinelas simulam WAL/SHM remanescentes que também precisam ser preservados.
+        std::fs::write(db_path.with_extension("db-wal"), b"wal-sentinel").unwrap();
+        std::fs::write(db_path.with_extension("db-shm"), b"shm-sentinel").unwrap();
+
+        let reopened = Database::open_with_key(&db_path, "chave-errada").unwrap();
+        let count: i64 = reopened
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM settings", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "novo vault deve começar vazio");
+        drop(reopened);
+
+        let find_backup = |prefix: &str| {
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(&format!("{prefix}.unreadable-"))
+                })
+                .unwrap_or_else(|| panic!("backup de {prefix} ausente"))
+        };
+        assert_eq!(std::fs::read(find_backup("vault.db-wal")).unwrap(), b"wal-sentinel");
+        // -shm é só o índice do WAL (o SQLite o reconstrói); basta não ser removido.
+        assert!(find_backup("vault.db-shm").exists());
+
+        let backup = Database::try_open(&find_backup("vault.db"), "chave-original").unwrap();
+        let marker: String = backup
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT value FROM settings WHERE key = 'marker'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(marker, "preservado");
+        drop(backup);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

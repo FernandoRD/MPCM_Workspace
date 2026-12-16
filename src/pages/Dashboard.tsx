@@ -45,6 +45,8 @@ import { launchRdpSession, launchTerminalSession, launchVncSession } from "@/lib
 import type { GroupTreeNode } from "@/lib/groups";
 import { buildGroupTree, collectAllGroupPaths, isGroupInTree } from "@/lib/groups";
 import { formatDate } from "@/lib/utils";
+import { notify } from "@/lib/notifications";
+import { APP_NAME } from "@/lib/appInfo";
 import { cn } from "@/lib/utils";
 import { buildSessionRoute, isStandaloneWindow } from "@/lib/windowMode";
 
@@ -237,6 +239,11 @@ export function Dashboard() {
   };
 
   const handleDeleteHost = (hostId: string) => {
+    // Com settings em loadError o tombstone não seria gravado e a exclusão voltaria no próximo pull.
+    if (useSettingsStore.getState().loadError) {
+      notify(APP_NAME, t("common.localVaultLoadFailed"));
+      return;
+    }
     const currentDeletedHosts = useSettingsStore.getState().settings.sync.deletedHosts;
     deleteHost(hostId);
     updateSync({

@@ -19,7 +19,8 @@ import {
 import { formatDate } from "@/lib/utils";
 import { TransferSecretsPayload } from "@/lib/portableState";
 import { parseTransferSecretsPayload } from "@/lib/portableStateSchema";
-import { applyPortableStateTransaction } from "@/lib/portableStatePersistence";
+import { applyPortableStateTransaction, localVaultLoadFailed } from "@/lib/portableStatePersistence";
+import { clearLastSeenRemote, endSync, tryBeginSync } from "@/lib/sync";
 
 interface ToastState { type: "success" | "error" | "info"; message: string }
 type Toast = ToastState | null;
@@ -127,6 +128,16 @@ export function Backup() {
 
   const handleConfirmImport = async () => {
     if (!importPreview) return;
+    // Stores vazias por falha de carga: o apply (DELETE + reinserção) apagaria dados locais.
+    if (localVaultLoadFailed()) {
+      showToast("error", t("backup.import.blockedLoadError"));
+      return;
+    }
+    // Trava compartilhada com push/pull: um pull concorrente não pode sobrescrever o restore.
+    if (!tryBeginSync()) {
+      showToast("error", t("sync.errors.syncInProgress"));
+      return;
+    }
     setLoading("import");
     try {
       const { backup, secrets } = importPreview;
@@ -152,6 +163,8 @@ export function Backup() {
         sshKeys: finalSshKeys,
         settings: importSettings && hydrated.settings ? hydrated.settings : settings,
       });
+      // O estado local mudou fora do sync: o próximo auto-sync exige push/pull manual.
+      clearLastSeenRemote(true);
 
       const msg = secrets
         ? t("backup.import.successWithCreds")
@@ -165,6 +178,7 @@ export function Backup() {
     } catch (error) {
       showToast("error", String(error));
     } finally {
+      endSync();
       setLoading(null);
     }
   };

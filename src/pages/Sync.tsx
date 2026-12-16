@@ -19,14 +19,24 @@ import { cn } from "@/lib/utils";
 import { formatDate } from "@/lib/utils";
 import {
   buildSyncPayload,
-  parseSyncFile,
   applySyncPayload,
+  assertLastSeenGeneration,
+  endSync,
+  isRemoteNotFoundError,
+  localSyncContentHash,
+  setLastSeenRemote,
+  lastSeenRemoteGeneration,
+  withRemoteTombstones,
+  SyncFile,
+  SyncRestoredDuringOperationError,
   SyncResult,
+  tryBeginSync,
 } from "@/lib/sync";
-import { pushToProvider, pullFromProvider } from "@/lib/syncProviders";
+import { pushToProvider, fetchRemoteSyncFile } from "@/lib/syncProviders";
 import { APP_NAME } from "@/lib/appInfo";
 import { setSessionMasterPassword } from "@/lib/masterPasswordSession";
-import { applyPortableStateTransaction } from "@/lib/portableStatePersistence";
+import { applyPortableStateTransaction, localVaultLoadFailed } from "@/lib/portableStatePersistence";
+import { saveCreatedGistId, useAutoSyncPauseStore } from "@/hooks/useAutoSync";
 
 // ─── Página principal ─────────────────────────────────────────────────────────
 
@@ -48,7 +58,33 @@ export function Sync() {
     action: "push" | "pull";
   }>({ open: false, action: "push" });
 
+  // Push manual cujo remoto não pôde ser lido: aguarda confirmação explícita para sobrescrever.
+  const [overwritePrompt, setOverwritePrompt] = useState<{
+    masterPassword: string | null;
+    readError: string;
+  } | null>(null);
+
   const isBusy = syncStatus !== "idle";
+
+  // Stores vazias por falha de carga não refletem o banco: push publicaria um vault
+  // incompleto e pull (DELETE + reinserção em db_apply_portable_state) apagaria hosts locais.
+  const blockedByLoadError = () => {
+    if (!localVaultLoadFailed()) return false;
+    setError(t("sync.errors.localVaultLoadFailed"));
+    return true;
+  };
+
+  const syncErrorMessage = (e: unknown) =>
+    e instanceof SyncRestoredDuringOperationError
+      ? t("sync.errors.restoredDuringSync")
+      : isRemoteNotFoundError(e) ? t("sync.errors.remoteNotFound") : e instanceof Error ? e.message : String(e);
+
+  // Sync automático (ou outro manual) em andamento: recusa em vez de concorrer.
+  const blockedBySyncInProgress = () => {
+    if (tryBeginSync()) return false;
+    setError(t("sync.errors.syncInProgress"));
+    return true;
+  };
 
   const providers: { id: SyncProvider; icon: React.ElementType; title: string; desc: string }[] = [
     { id: "githubGist", icon: GitBranch, title: t("sync.providers.githubGist"), desc: t("sync.providers.githubGistDescription") },
@@ -58,6 +94,7 @@ export function Sync() {
   ];
 
   const handlePush = () => {
+    if (blockedByLoadError()) return;
     if (security?.syncCredentials && security.masterPasswordSet) {
       setMasterPasswordModal({ open: true, action: "push" });
     } else if (security?.syncCredentials && !security.masterPasswordSet) {
@@ -70,6 +107,7 @@ export function Sync() {
   };
 
   const handlePull = () => {
+    if (blockedByLoadError()) return;
     if (security?.syncCredentials && security.masterPasswordSet) {
       setMasterPasswordModal({ open: true, action: "pull" });
     } else if (security?.syncCredentials && !security.masterPasswordSet) {
@@ -79,78 +117,87 @@ export function Sync() {
     }
   };
 
-  const doPush = async (masterPassword: string | null) => {
+  const doPush = async (masterPassword: string | null, overwriteUnreadableRemote = false) => {
+    if (blockedByLoadError()) return;
+    if (blockedBySyncInProgress()) return;
+    const generation = lastSeenRemoteGeneration();
     setSyncStatus("pushing");
     setError(null);
     setLastResult(null);
     try {
-      const localHostIds = new Set(hosts.map((host) => host.id));
-      const inferredDeletedHosts: Record<string, string> = {};
-
-      try {
-        const remoteJson = await pullFromProvider(sync);
-        const remoteFile = parseSyncFile(remoteJson);
-        const deletedAt = new Date().toISOString();
-        for (const remoteHost of remoteFile.hosts ?? []) {
-          if (!localHostIds.has(remoteHost.id)) {
-            inferredDeletedHosts[remoteHost.id] = remoteFile.deletedHosts?.[remoteHost.id] ?? deletedAt;
-          }
+      // Lê o remoto antes de sobrescrevê-lo para preservar tombstones de outros
+      // dispositivos. Inexistente (SYNC_REMOTE_NOT_FOUND / vazio) segue sem ele;
+      // qualquer outra falha só segue após confirmação explícita do usuário.
+      let remoteFile: SyncFile | null = null;
+      const gistNotCreated = sync.provider === "githubGist" && !sync.gist?.gistId;
+      if (!gistNotCreated && !overwriteUnreadableRemote) {
+        try {
+          remoteFile = await fetchRemoteSyncFile(sync);
+        } catch (e) {
+          setOverwritePrompt({ masterPassword, readError: String(e) });
+          return;
         }
-      } catch {
-        // O remoto pode ainda não existir no primeiro push; nesse caso o upload
-        // normal continua sendo a fonte de verdade.
       }
 
-      const settingsForPush = {
-        ...settings,
-        sync: {
-          ...settings.sync,
-          deletedHosts: {
-            ...(settings.sync.deletedHosts ?? {}),
-            ...inferredDeletedHosts,
-          },
-        },
-      };
-
+      const settingsForPush = remoteFile ? withRemoteTombstones(settings, remoteFile) : settings;
       const payload = await buildSyncPayload(hosts, credentials, sshKeys, settingsForPush, masterPassword);
+      assertLastSeenGeneration(generation);
       const newGistId = await pushToProvider(sync, payload);
-      if (newGistId) updateSync({ gist: { ...sync.gist!, gistId: newGistId } });
-      updateSync({
-        deletedHosts: settingsForPush.sync.deletedHosts,
-        lastSyncAt: new Date().toISOString(),
-      });
+      const pushedSync = newGistId ? { ...sync, gist: { ...sync.gist!, gistId: newGistId } } : sync;
+      if (newGistId) saveCreatedGistId(newGistId);
+      await setLastSeenRemote(
+        pushedSync,
+        (JSON.parse(payload) as SyncFile).syncedAt,
+        await localSyncContentHash(hosts, credentials, sshKeys, settings),
+        generation
+      );
+      updateSync({ lastSyncAt: new Date().toISOString() });
       notify(APP_NAME, t("notifications.syncPushSuccess"));
     } catch (e) {
-      setError(String(e));
+      setError(syncErrorMessage(e));
       notify(APP_NAME, t("notifications.syncError"));
     } finally {
+      // Também libera quando aguarda o modal "Sobrescrever remoto": a confirmação readquire.
+      endSync();
       setSyncStatus("idle");
     }
   };
 
   const doPull = async (masterPassword: string | null) => {
+    if (blockedByLoadError()) return;
+    if (blockedBySyncInProgress()) return;
+    const generation = lastSeenRemoteGeneration();
     setSyncStatus("pulling");
     setError(null);
     setLastResult(null);
     try {
-      const remoteJson = await pullFromProvider(sync);
-      const file = parseSyncFile(remoteJson);
+      const file = await fetchRemoteSyncFile(sync);
+      if (!file) throw new Error(t("sync.errors.remoteNotFound"));
       const result = await applySyncPayload(
         file,
         masterPassword,
         "merge",
-        hosts,
-        credentials,
-        sshKeys,
-        settings,
-        applyPortableStateTransaction
+        // Lido após fetch/decifragem, não no render: edições feitas nesse intervalo sobrevivem.
+        () => ({
+          hosts: useHostsStore.getState().hosts,
+          credentials: useCredentialsStore.getState().credentials,
+          sshKeys: useSshKeysStore.getState().sshKeys,
+          settings: useSettingsStore.getState().settings,
+        }),
+        applyPortableStateTransaction,
+        { generation, committedSettings: () => useSettingsStore.getState().settings }
       );
+      // Pull não altera o destino (mergePortableSettings mantém sync local): mesma chave.
+      // Mesclado igual ao remoto: grava o hash do snapshot gravado (auto-sync só envia se
+      // ele mudar). Se diverge (itens/tombstones só locais), sem hash: o próximo tick envia.
+      await setLastSeenRemote(sync, file.syncedAt, result.divergesFromRemote ? undefined : result.contentHash, generation);
       setLastResult(result);
       notify(APP_NAME, t("notifications.syncPullSuccess"));
     } catch (e) {
-      setError(String(e));
+      setError(syncErrorMessage(e));
       notify(APP_NAME, t("notifications.syncError"));
     } finally {
+      endSync();
       setSyncStatus("idle");
     }
   };
@@ -284,6 +331,37 @@ export function Sync() {
         }}
         onCancel={() => setMasterPasswordModal((m) => ({ ...m, open: false }))}
       />
+
+      {/* Confirmação para sobrescrever remoto ilegível */}
+      <Modal
+        open={overwritePrompt !== null}
+        onClose={() => setOverwritePrompt(null)}
+        title={t("sync.overwriteRemote.title")}
+        size="md"
+      >
+        <div className="flex flex-col gap-4">
+          <p className="text-sm text-[var(--text-secondary)]">{t("sync.overwriteRemote.description")}</p>
+          <p className="max-h-40 overflow-auto break-words rounded-md border border-[var(--danger)]/30 bg-[var(--danger)]/5 px-3 py-2 font-mono text-xs text-[var(--danger)]">
+            {overwritePrompt?.readError}
+          </p>
+          <div className="flex justify-end gap-2 pt-1">
+            <Button variant="ghost" size="sm" onClick={() => setOverwritePrompt(null)}>
+              {t("common.cancel")}
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
+              onClick={() => {
+                const masterPassword = overwritePrompt?.masterPassword ?? null;
+                setOverwritePrompt(null);
+                void doPush(masterPassword, true);
+              }}
+            >
+              {t("sync.overwriteRemote.confirm")}
+            </Button>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }
@@ -563,6 +641,7 @@ function AutoSyncConfig({
   const masterPasswordMissing = !security?.masterPasswordSet;
   const firstManualSyncMissing = !sync.lastSyncAt;
   const blocked = sync.autoSync && (masterPasswordMissing || firstManualSyncMissing);
+  const pauseReason = useAutoSyncPauseStore((s) => s.reason);
 
   const handleToggle = () => {
     if (sync.autoSync) {
@@ -675,8 +754,16 @@ function AutoSyncConfig({
             </div>
           </div>
 
+          {/* Pausa: motivo em vez do countdown, que ficaria parado em "em breve" */}
+          {pauseReason && !blocked && (
+            <div className="flex items-start gap-2 rounded-lg border border-[var(--danger)]/30 bg-[var(--danger)]/5 px-3 py-2">
+              <AlertCircle size={13} className="mt-0.5 shrink-0 text-[var(--danger)]" />
+              <p className="text-xs leading-relaxed text-[var(--danger)]">{t(pauseReason)}</p>
+            </div>
+          )}
+
           {/* Próximo sync */}
-          {remainingMin !== null && !blocked && (
+          {remainingMin !== null && !blocked && !pauseReason && (
             <div className="flex items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-primary)] px-3 py-2">
               <Timer size={13} className="text-[var(--accent)] shrink-0" />
               <p className="text-xs text-[var(--text-secondary)]">

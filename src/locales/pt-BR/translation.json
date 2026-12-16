@@ -298,7 +298,9 @@
       "labelRequired": "Nome é obrigatório",
       "hostRequired": "Host é obrigatório",
       "portInvalid": "Porta deve ser entre 1 e 65535",
-      "usernameRequired": "Usuário é obrigatório"
+      "usernameRequired": "Usuário é obrigatório",
+      "hostInvalid": "Host inválido. Use apenas letras, números, '.', '-', '_', ':', '%' e colchetes, sem '-' no início (máx. 253 caracteres)",
+      "usernameInvalid": "O usuário da credencial selecionada é inválido para este protocolo (não pode começar com '-' nem conter espaços, caracteres de controle ou símbolos de shell; no RDP apenas ';' e caracteres de controle são proibidos)"
     }
   },
   "protocols": {
@@ -409,7 +411,9 @@
       "duplicateIdInFile": "O id {{value}} aparece mais de uma vez no arquivo.",
       "duplicateIdentityInFile": "Há mais de uma linha apontando para o mesmo destino: {{value}}.",
       "missingLabel": "label é obrigatório.",
-      "missingHost": "host é obrigatório."
+      "missingHost": "host é obrigatório.",
+      "invalidHost": "Host inválido: {{value}}. Use apenas letras, números, '.', '-', '_', ':', '%' e colchetes, sem '-' no início.",
+      "invalidUsername": "Usuário inválido: {{value}}. Não pode começar com '-' nem conter espaços, caracteres de controle ou símbolos de shell."
     }
   },
   "terminal": {
@@ -435,7 +439,9 @@
       "fingerprintLabel": "Fingerprint (SHA-256)",
       "warning": "Se você não consegue verificar esta fingerprint com o administrador do servidor, recuse a conexão.",
       "reject": "Recusar",
-      "trustAndConnect": "Confiar e conectar"
+      "trustAndConnect": "Confiar e conectar",
+      "cancelled": "Conexão cancelada: a chave do host não foi confiada.",
+      "mismatch": "A chave do host mudou em relação à registrada. Por segurança, a conexão foi bloqueada; verifique o servidor antes de remover a entrada antiga."
     }
   },
   "sftp": {
@@ -540,7 +546,7 @@
       },
       "certificateModes": {
         "ignore": "Ignorar avisos de certificado",
-        "strict": "Validar certificado"
+        "strict": "Verificar certificado (confiar no primeiro uso)"
       },
       "internalClient": {
         "title": "Preferências visuais da sessão RDP",
@@ -670,7 +676,17 @@
       "s3Missing": "S3 não configurado.",
       "webdavMissing": "WebDAV não configurado.",
       "customUrlMissing": "URL do endpoint customizado não configurada.",
-      "providerMissing": "Nenhum provider de sync configurado."
+      "providerMissing": "Nenhum provider de sync configurado.",
+      "localVaultLoadFailed": "Sincronização bloqueada: hosts, credenciais, chaves SSH ou configurações não carregaram do banco local. Use “Tentar recarregar” no aviso do topo e verifique os logs antes de enviar ou importar, para não apagar dados.",
+      "remoteNotFound": "O arquivo de sync não existe no destino remoto (HTTP 404, vault.json ausente no Gist ou conteúdo vazio). Verifique o destino configurado ou envie a partir do dispositivo de origem.",
+      "restoredDuringSync": "Um backup foi restaurado durante a operação; repita a sincronização.",
+      "syncInProgress": "Já existe uma sincronização em andamento. Aguarde ela terminar e tente novamente.",
+      "gistNotFoundOnPush": "O Gist configurado não foi encontrado (HTTP 404): ele pode ter sido apagado ou o token não tem acesso a ele. Verifique o Gist ID ou deixe-o em branco e salve para criar um novo Gist."
+    },
+    "overwriteRemote": {
+      "title": "Sobrescrever remoto?",
+      "description": "Não foi possível ler o arquivo de sync atual no destino remoto (erro abaixo). Se continuar, o conteúdo remoto atual será substituído pelos dados deste dispositivo, incluindo exclusões registradas por outros dispositivos que ainda não foram importadas. Esta ação não pode ser desfeita.",
+      "confirm": "Sobrescrever remoto"
     },
     "masterPasswordPushPrompt": "Informe a senha mestra para cifrar as credenciais antes de enviar.",
     "masterPasswordPullPrompt": "Informe a senha mestra para decifrar as credenciais recebidas.",
@@ -752,7 +768,11 @@
       "blockedNeedsSessionPassword": "Sincronização automática bloqueada. Faça um sync manual e informe a senha mestra nesta sessão.",
       "errorWithMessage": "Erro no sync automático: {{error}}",
       "nextSyncIn": "Próximo sync em {{minutes}} min",
-      "nextSyncNow": "Sincronizando em breve..."
+      "nextSyncNow": "Sincronizando em breve...",
+      "remoteNewer": "Sincronização automática pausada: o arquivo remoto mudou desde o último sync deste dispositivo (ou ainda não foi lido aqui). Importe do remoto ou envie manualmente para confirmar qual versão deve prevalecer.",
+      "emptyVaultNeedsManualPush": "Sincronização automática não envia um vault vazio. Se você removeu tudo de propósito, use “Enviar para Remoto” para publicar a exclusão total manualmente.",
+      "pausedLoadError": "Sincronização automática pausada: hosts, credenciais, chaves SSH ou configurações não carregaram do banco local. Use “Tentar recarregar” no aviso do topo e verifique os logs.",
+      "pausedAfterRestore": "Sincronização automática pausada: backup restaurado. Envie ou importe manualmente para escolher qual versão vale."
     }
   },
   "backup": {
@@ -772,6 +792,7 @@
       "protocolBreakdown": "SSH: {{ssh}} • Telnet: {{telnet}} • RDP: {{rdp}} • VNC: {{vnc}}"
     },
     "import": {
+      "blockedLoadError": "Importação bloqueada: hosts, credenciais, chaves SSH ou configurações não carregaram do banco local. Use “Tentar recarregar” no aviso do topo e verifique os logs antes de restaurar, para não apagar dados.",
       "title": "Importar Backup",
       "description": "Restaura hosts, protocolos e configurações a partir de um arquivo .sshvault",
       "button": "Selecionar arquivo...",
@@ -1058,7 +1079,8 @@
     "yes": "Sim",
     "no": "Não",
     "confirmDelete": "Tem certeza que deseja excluir \"{{name}}\"?",
-    "noResults": "Nenhum resultado encontrado"
+    "noResults": "Nenhum resultado encontrado",
+    "localVaultLoadFailed": "Operação bloqueada: hosts, credenciais, chaves SSH ou configurações não carregaram do banco local. Use “Tentar recarregar” no aviso do topo e verifique os logs antes de importar ou sincronizar, para não apagar dados."
   },
   "notifications": {
     "terminalConnected": "Conectado: {{host}}",
@@ -1182,5 +1204,13 @@
       "disconnected": "Sessão encerrada",
       "error": "Erro ao iniciar"
     }
+  },
+  "localLoadError": {
+    "message": "Não foi possível carregar parte dos dados locais. Para evitar perda de dados, alterações de configurações não serão salvas e sincronização, backup e importação ficam bloqueados. Reiniciar o aplicativo pode não resolver; verifique os logs.",
+    "retry": "Tentar recarregar",
+    "resetSettings": "Redefinir configurações",
+    "resetSettingsTitle": "Redefinir configurações?",
+    "resetSettingsDescription": "As configurações salvas não puderam ser lidas. Redefinir grava os valores padrão por cima delas e estes itens voltam ao padrão: tema, idioma, configurações de terminal, SSH, RDP e VNC, grupos, snippets, túneis, workspaces, destino e credenciais de sincronização e a configuração da senha mestra. Hosts, credenciais e chaves SSH não são alterados. Esta ação não pode ser desfeita. Depois, configure o destino de sincronização e use “Importar do Remoto” ANTES de qualquer envio, para recuperar o que estava salvo lá em vez de sobrescrevê-lo.",
+    "resetSettingsConfirm": "Redefinir"
   }
 }

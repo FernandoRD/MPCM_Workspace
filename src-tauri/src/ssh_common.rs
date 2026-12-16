@@ -114,25 +114,53 @@ pub fn build_ssh_config(
     Arc::new(config)
 }
 
-// ─── Known hosts (TOFU) ───────────────────────────────────────────────────────
+// ─── Known hosts ───────────────────────────────────────────────────────────
 
 fn known_hosts_path(data_dir: &Path) -> PathBuf {
     data_dir.join("known_hosts.json")
 }
 
-pub fn load_known_hosts(data_dir: &Path) -> HashMap<String, String> {
+/// Lê `known_hosts.json`. Arquivo ausente = mapa vazio; arquivo ilegível ou
+/// corrompido = erro (falha fechada), para nunca sobrescrever chaves confiáveis.
+pub fn read_known_hosts(data_dir: &Path) -> Result<HashMap<String, String>, String> {
     let path = known_hosts_path(data_dir);
-    std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    match std::fs::read_to_string(&path) {
+        Ok(content) => serde_json::from_str(&content).map_err(|e| {
+            format!(
+                "known_hosts.json is corrupted at {}: {e}. Rename or delete the file to start over (every host will ask for fingerprint confirmation again).",
+                path.display()
+            )
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+        Err(e) => Err(format!("Falha ao ler known_hosts ({}): {e}", path.display())),
+    }
 }
 
-pub fn save_known_hosts(data_dir: &Path, hosts: &HashMap<String, String>) {
+/// Grava de forma atômica: arquivo temporário no mesmo diretório + `rename`.
+pub fn save_known_hosts(data_dir: &Path, hosts: &HashMap<String, String>) -> Result<(), String> {
+    use std::io::Write;
+
     let path = known_hosts_path(data_dir);
-    if let Ok(json) = serde_json::to_string_pretty(hosts) {
-        let _ = std::fs::write(path, json);
+    let json = serde_json::to_string_pretty(hosts).map_err(|e| e.to_string())?;
+    let tmp = data_dir.join(format!(
+        ".known_hosts.json.{}-{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default()
+    ));
+    let result = std::fs::File::create(&tmp)
+        .and_then(|mut file| {
+            file.write_all(json.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|_| std::fs::rename(&tmp, &path));
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Falha ao gravar known_hosts ({}): {e}", path.display()));
     }
+    Ok(())
 }
 
 // ─── Utilitários de string ────────────────────────────────────────────────────
@@ -156,7 +184,7 @@ pub fn format_host_key(host: &str, port: u16) -> String {
     format!("[{}]:{}", host, port)
 }
 
-// ─── Handler TOFU para known_hosts ───────────────────────────────────────────
+// ─── Handler estrito para known_hosts ──────────────────────────────────────────
 
 #[derive(Debug, PartialEq, Eq)]
 enum HostKeyVerification {
@@ -173,40 +201,46 @@ fn classify_host_key(stored: Option<&str>, fingerprint: &str) -> HostKeyVerifica
     }
 }
 
+/// Motivo pelo qual o handler estrito rejeitou a chave, com a fingerprint recebida.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostKeyRejection {
+    Unknown(String),
+    Mismatch(String),
+}
+
+pub type CapturedRejection = Arc<std::sync::Mutex<Option<HostKeyRejection>>>;
+
+/// Erro de contrato com o frontend (`src/lib/hostKeyTrust.ts`):
+/// `HOST_KEY_UNKNOWN:<fingerprint>` ou `HOST_KEY_MISMATCH:<fingerprint recebida>`.
+pub fn host_key_rejection_error(captured: &CapturedRejection) -> Option<String> {
+    let rejection = captured.lock().ok()?.clone()?;
+    Some(match rejection {
+        HostKeyRejection::Unknown(fingerprint) => format!("HOST_KEY_UNKNOWN:{fingerprint}"),
+        HostKeyRejection::Mismatch(fingerprint) => format!("HOST_KEY_MISMATCH:{fingerprint}"),
+    })
+}
+
 /// Handler russh que valida a chave apresentada contra `known_hosts`.
 ///
-/// `new` mantém o comportamento legado de TOFU para fluxos que fazem uma
-/// sondagem explícita antes de conectar. `new_strict` rejeita hosts desconhecidos
-/// e captura a fingerprint para o chamador solicitar confirmação ao usuário.
+/// Rejeita hosts desconhecidos (sem TOFU) e chaves divergentes, registrando o motivo e a
+/// fingerprint para o chamador pedir confirmação (`ssh_trust_host`) ou alertar sobre MITM.
 pub struct KnownHostsHandler {
     pub host_key: String,
     pub known_hosts: Arc<std::sync::Mutex<HashMap<String, String>>>,
-    unknown_fingerprint: Option<Arc<std::sync::Mutex<Option<String>>>>,
+    rejection: CapturedRejection,
 }
 
 impl KnownHostsHandler {
-    pub fn new(
-        host: &str,
-        port: u16,
-        known_hosts: Arc<std::sync::Mutex<HashMap<String, String>>>,
-    ) -> Self {
-        Self {
-            host_key: format_host_key(host, port),
-            known_hosts,
-            unknown_fingerprint: None,
-        }
-    }
-
     pub fn new_strict(
         host: &str,
         port: u16,
         known_hosts: Arc<std::sync::Mutex<HashMap<String, String>>>,
-        unknown_fingerprint: Arc<std::sync::Mutex<Option<String>>>,
+        rejection: CapturedRejection,
     ) -> Self {
         Self {
             host_key: format_host_key(host, port),
             known_hosts,
-            unknown_fingerprint: Some(unknown_fingerprint),
+            rejection,
         }
     }
 }
@@ -220,37 +254,72 @@ impl client::Handler for KnownHostsHandler {
         server_public_key: &PublicKey,
     ) -> Result<bool, Self::Error> {
         let fingerprint = server_public_key.fingerprint();
-        let mut kh = self
+        let kh = self
             .known_hosts
             .lock()
             .expect("known_hosts mutex não pode ser envenenado");
-        match classify_host_key(kh.get(&self.host_key).map(String::as_str), &fingerprint) {
-            HostKeyVerification::Trusted => Ok(true),
+        let rejection = match classify_host_key(kh.get(&self.host_key).map(String::as_str), &fingerprint) {
+            HostKeyVerification::Trusted => return Ok(true),
             HostKeyVerification::Mismatch => {
                 // Fingerprint diferente — possível MITM
-                Err(russh::Error::WrongServerSig)
+                log::warn!(
+                    "ssh: host key divergente para {} (recebida {fingerprint})",
+                    self.host_key
+                );
+                HostKeyRejection::Mismatch(fingerprint)
             }
-            HostKeyVerification::Unknown => match &self.unknown_fingerprint {
-                Some(captured) => {
-                    *captured
-                        .lock()
-                        .expect("fingerprint desconhecida mutex não pode ser envenenado") =
-                        Some(fingerprint);
-                    Err(russh::Error::WrongServerSig)
-                }
-                None => {
-                    // Compatibilidade com fluxos que já fazem confirmação prévia.
-                    kh.insert(self.host_key.clone(), fingerprint);
-                    Ok(true)
-                }
-            },
-        }
+            HostKeyVerification::Unknown => HostKeyRejection::Unknown(fingerprint),
+        };
+        *self
+            .rejection
+            .lock()
+            .expect("rejeição de host key mutex não pode ser envenenado") = Some(rejection);
+        Err(russh::Error::WrongServerSig)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_host_key, HostKeyVerification};
+    use super::{
+        classify_host_key, host_key_rejection_error, read_known_hosts, save_known_hosts,
+        CapturedRejection, HostKeyRejection, HostKeyVerification,
+    };
+    use std::collections::HashMap;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mpcm-known-hosts-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn missing_known_hosts_is_empty_and_corrupted_fails_closed() {
+        let dir = temp_dir("parse");
+        assert!(read_known_hosts(&dir).unwrap().is_empty());
+        std::fs::write(dir.join("known_hosts.json"), "{ not json").unwrap();
+        let error = read_known_hosts(&dir).unwrap_err();
+        assert!(error.contains(&dir.join("known_hosts.json").display().to_string()));
+        assert!(error.contains("Rename or delete"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_known_hosts_round_trips_without_leaving_temp_files() {
+        let dir = temp_dir("save");
+        let hosts = HashMap::from([("[h]:22".to_string(), "SHA256:abc".to_string())]);
+        save_known_hosts(&dir, &hosts).unwrap();
+        assert_eq!(read_known_hosts(&dir).unwrap(), hosts);
+        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert_eq!(entries.len(), 1, "somente known_hosts.json deve restar");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn classifies_unknown_host_without_trusting_it() {
@@ -265,6 +334,22 @@ mod tests {
         assert_eq!(
             classify_host_key(Some("SHA256:known"), "SHA256:known"),
             HostKeyVerification::Trusted
+        );
+    }
+
+    #[test]
+    fn rejection_errors_follow_frontend_contract() {
+        let captured = CapturedRejection::default();
+        assert_eq!(host_key_rejection_error(&captured), None);
+        *captured.lock().unwrap() = Some(HostKeyRejection::Unknown("SHA256:new".into()));
+        assert_eq!(
+            host_key_rejection_error(&captured).as_deref(),
+            Some("HOST_KEY_UNKNOWN:SHA256:new")
+        );
+        *captured.lock().unwrap() = Some(HostKeyRejection::Mismatch("SHA256:changed".into()));
+        assert_eq!(
+            host_key_rejection_error(&captured).as_deref(),
+            Some("HOST_KEY_MISMATCH:SHA256:changed")
         );
     }
 

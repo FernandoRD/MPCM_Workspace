@@ -33,6 +33,7 @@ import { useSettingsStore } from "@/store/settings";
 import { useConnectionLogsStore } from "@/store/connectionLogs";
 import { Button } from "@/components/ui/Button";
 import { logFrontendError } from "@/lib/logger";
+import { describeHostKeyError } from "@/lib/hostKeyTrust";
 import { launchTerminalSession } from "@/lib/sessionLauncher";
 import { readSessionBootstrap, withStandaloneQuery } from "@/lib/windowMode";
 
@@ -302,7 +303,7 @@ export function SftpPage({
         return;
       }
 
-      const message = String(err);
+      const message = describeHostKeyError(err, t);
       setStatus("error");
       setError(message);
       updateSftpStatus("error");

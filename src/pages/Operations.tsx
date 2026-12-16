@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
+import { useTranslation } from "react-i18next";
 import { v4 as uuidv4 } from "uuid";
 import {
   FolderKanban,
@@ -52,6 +53,8 @@ import { sanitizeTunnelProfileInput } from "@/lib/inputSanitizers";
 import { matchesHostSearch } from "@/lib/hostSearch";
 import { launchTerminalSession } from "@/lib/sessionLauncher";
 import { cn, formatDate } from "@/lib/utils";
+import { Modal } from "@/components/ui/Modal";
+import { describeHostKeyError, useHostKeyPrompt, withHostKeyTrust } from "@/lib/hostKeyTrust";
 import { buildSessionRoute, isStandaloneWindow } from "@/lib/windowMode";
 
 interface BatchResult {
@@ -74,6 +77,8 @@ function asNumber(value: string): number {
 }
 
 export function Operations() {
+  const { t } = useTranslation();
+  const { prompt: hostKeyPrompt, confirm: confirmHostKey, answer: answerHostKey } = useHostKeyPrompt();
   const navigate = useNavigate();
   const location = useLocation();
   const hosts = useHostsStore((s) => s.hosts);
@@ -699,16 +704,16 @@ export function Operations() {
     const credential = host.credentialId ? getCredential(host.credentialId) : undefined;
     const sshKey = credential?.keyId ? getSshKey(credential.keyId) : undefined;
     try {
-      await startTunnel({
+      await withHostKeyTrust(host.host, host.port, () => startTunnel({
         profile,
         host,
         credential,
         sshKey,
         sshSettings: settings.ssh,
-      });
+      }), confirmHostKey);
       showFeedback("success", text.tunnel.started.replace("{{label}}", profile.label));
     } catch (error) {
-      showFeedback("error", String(error));
+      showFeedback("error", describeHostKeyError(error, t));
     }
   };
 
@@ -748,41 +753,44 @@ export function Operations() {
       stderr: "",
     })));
 
-    for (const host of selectedHosts) {
-      try {
-        const result = await runRemoteCommand({
-          host,
-          hostId: host.id,
-          snippetId: batchSnippetId,
-          cwd: "~",
-        });
+    try {
+      for (const host of selectedHosts) {
+        try {
+          // Hosts do batch são sequenciais; confirmações concorrentes (túnel) entram na fila do hook.
+          const result = await withHostKeyTrust(host.host, host.port, () => runRemoteCommand({
+            host,
+            hostId: host.id,
+            snippetId: batchSnippetId,
+            cwd: "~",
+          }), confirmHostKey);
 
-        setBatchResults((current) => current.map((entry) =>
-          entry.hostId === host.id
-            ? {
-                ...entry,
-                status: result.exit_status === 0 ? "success" : "error",
-                stdout: result.stdout,
-                stderr: result.stderr,
-                exitStatus: result.exit_status,
-                durationMs: result.duration_ms,
-              }
-            : entry
-        ));
-      } catch (error) {
-        setBatchResults((current) => current.map((entry) =>
-          entry.hostId === host.id
-            ? {
-                ...entry,
-                status: "error",
-                error: String(error),
-              }
-            : entry
-        ));
+          setBatchResults((current) => current.map((entry) =>
+            entry.hostId === host.id
+              ? {
+                  ...entry,
+                  status: result.exit_status === 0 ? "success" : "error",
+                  stdout: result.stdout,
+                  stderr: result.stderr,
+                  exitStatus: result.exit_status,
+                  durationMs: result.duration_ms,
+                }
+              : entry
+          ));
+        } catch (error) {
+          setBatchResults((current) => current.map((entry) =>
+            entry.hostId === host.id
+              ? {
+                  ...entry,
+                  status: "error",
+                  error: describeHostKeyError(error, t),
+                }
+              : entry
+          ));
+        }
       }
+    } finally {
+      setBatchRunning(false);
     }
-
-    setBatchRunning(false);
   };
 
   const tunnelKindLabel = (kind: TunnelProfile["kind"]) => {
@@ -1420,6 +1428,20 @@ export function Operations() {
           </div>
         </section>
       </div>
+      <Modal open={!!hostKeyPrompt} onClose={() => hostKeyPrompt && answerHostKey(hostKeyPrompt, false)} title={t("terminal.hostKey.unknownTitle")} size="sm">
+        {hostKeyPrompt && (
+          <div className="space-y-3 text-sm">
+            <p>{t("terminal.hostKey.unknownDescription", { host: hostKeyPrompt.host, port: hostKeyPrompt.port })}</p>
+            <p className="text-xs text-[var(--text-muted)]">{t("terminal.hostKey.fingerprintLabel")}</p>
+            <code className="block break-all rounded bg-[var(--bg-primary)] p-2 text-xs">{hostKeyPrompt.fingerprint}</code>
+            <p className="text-xs text-[var(--text-muted)]">{t("terminal.hostKey.warning")}</p>
+            <div className="flex justify-end gap-2">
+              <Button variant="secondary" onClick={() => answerHostKey(hostKeyPrompt, false)}>{t("terminal.hostKey.reject")}</Button>
+              <Button onClick={() => answerHostKey(hostKeyPrompt, true)}>{t("terminal.hostKey.trustAndConnect")}</Button>
+            </div>
+          </div>
+        )}
+      </Modal>
     </div>
   );
 }

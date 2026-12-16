@@ -213,7 +213,7 @@ export function hydrateBackupData(
               multimon: false,
               clipboard: true,
               audioMode: "redirect",
-              certificateMode: "ignore",
+              certificateMode: "strict",
               internalClientPerformance: {
                 wallpaper: false,
                 fullWindowDrag: false,
@@ -238,7 +238,8 @@ export function hydrateBackupData(
             productivity: backup.settings.productivity,
           } as AppSettings,
           backup.settings,
-          secrets?.settings
+          secrets?.settings,
+          { importSyncTarget: true }
         )
       : null,
   };

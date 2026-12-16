@@ -1,6 +1,6 @@
 import { v4 as uuidv4 } from "uuid";
 import { HostEntry, AuthMethod, ConnectionProtocol, SshCompatPreset } from "@/types";
-import { sanitizeHostInput, sanitizeHosts } from "@/lib/inputSanitizers";
+import { isValidHost, isValidUsername, sanitizeHostInput, sanitizeHosts } from "@/lib/inputSanitizers";
 
 export const CSV_HOST_IMPORT_HEADERS = [
   "id",
@@ -32,6 +32,8 @@ export interface CsvHostImportError {
   code:
     | "missingLabel"
     | "missingHost"
+    | "invalidHost"
+    | "invalidUsername"
     | "invalidProtocol"
     | "invalidPort"
     | "invalidAuthMethod"
@@ -350,8 +352,11 @@ function parsePreviewRow(
 
   if (!label) errors.push({ code: "missingLabel" });
   if (!host) errors.push({ code: "missingHost" });
+  else if (!isValidHost(host)) errors.push({ code: "invalidHost", value: host });
   if (!protocol) {
     errors.push({ code: "invalidProtocol", value: protocolInput });
+  } else if (!isValidUsername(username, protocol)) {
+    errors.push({ code: "invalidUsername", value: username });
   }
 
   let port = protocol ? defaultPortForProtocol(protocol) : 22;

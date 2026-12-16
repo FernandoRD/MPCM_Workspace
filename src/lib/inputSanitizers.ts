@@ -37,6 +37,32 @@ function sanitizeProtocol(protocol: ConnectionProtocol | string | undefined): Co
   return "ssh";
 }
 
+// Espelha validate_host/validate_username do backend: valores viram argumentos de ssh/xfreerdp/vncviewer.
+const HOST_PATTERN = /^[A-Za-z0-9._:%[\]-]+$/;
+const HOST_ZONE_PATTERN = /^[A-Za-z0-9._-]+$/;
+const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/;
+const UNSAFE_USERNAME_CHARS = /[\s&|<>^"';`$()%!*?{}]/;
+
+/** Host/IP aceito para conexão (DNS, IPv4, IPv6 com colchetes ou zona). Vazio é inválido. */
+export function isValidHost(host: string): boolean {
+  if (host.length === 0 || host.length > 253 || host.startsWith("-") || !HOST_PATTERN.test(host)) return false;
+  // "%" só como zone id IPv6: "%VAR%" seria expandido por cmd.exe / Windows Terminal.
+  const percent = host.indexOf("%");
+  if (percent < 0) return true;
+  const addr = host.slice(0, percent);
+  let zone = host.slice(percent + 1);
+  if (addr.startsWith("[") && zone.endsWith("]")) zone = zone.slice(0, -1);
+  return addr.includes(":") && HOST_ZONE_PATTERN.test(zone);
+}
+
+/** Usuário vazio é aceito. RDP permite espaço e "\\" (contas AD); demais protocolos são estritos. */
+export function isValidUsername(username: string | undefined, protocol: ConnectionProtocol): boolean {
+  if (!username) return true;
+  if (CONTROL_CHARS.test(username) || username.includes(";")) return false;
+  if (protocol === "rdp") return true;
+  return !username.startsWith("-") && !UNSAFE_USERNAME_CHARS.test(username);
+}
+
 export function sanitizeHostInput<T extends Partial<HostEntry>>(host: T): T {
   return {
     ...host,

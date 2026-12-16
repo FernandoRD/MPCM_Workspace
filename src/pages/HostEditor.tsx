@@ -17,9 +17,10 @@ import { Modal } from "@/components/ui/Modal";
 import { CredentialForm } from "@/components/CredentialForm";
 import { TagBadge } from "@/components/ui/TagBadge";
 import { TotpDisplay } from "@/components/TotpDisplay/TotpDisplay";
-import { sanitizeHostInput } from "@/lib/inputSanitizers";
+import { isValidHost, isValidUsername, sanitizeHostInput } from "@/lib/inputSanitizers";
 import { collectAllGroupPaths, normalizeGroupPath } from "@/lib/groups";
 import { cn } from "@/lib/utils";
+import { describeHostKeyError, useHostKeyPrompt, withHostKeyTrust } from "@/lib/hostKeyTrust";
 
 type FormData = Omit<HostEntry, "id" | "createdAt" | "updatedAt" | "authMethod" | "passwordRef" | "privateKeyContent" | "passphrase" | "username">;
 
@@ -36,6 +37,7 @@ interface ValidationErrors {
   label?: string;
   host?: string;
   port?: string;
+  credential?: string;
 }
 
 interface TotpSetup {
@@ -70,6 +72,7 @@ export function HostEditor() {
   const [copyIdPassword, setCopyIdPassword] = useState("");
   const [copyIdStatus, setCopyIdStatus] = useState<"idle" | "loading" | "success" | "error">("idle");
   const [copyIdError, setCopyIdError] = useState<string | null>(null);
+  const { prompt: hostKeyPrompt, confirm: confirmHostKey, answer: answerHostKey } = useHostKeyPrompt();
   const parsedTags = tagsInput
     .split(",")
     .map((tag) => tag.trim())
@@ -112,21 +115,22 @@ export function HostEditor() {
     if (!sanitizedHost || !credential.keyId) return;
     const key = getSshKey(credential.keyId);
     if (!key?.publicKeyContent) return;
+    const publicKeyContent = key.publicKeyContent.trim();
     setCopyIdStatus("loading");
     setCopyIdError(null);
     try {
-      await invoke("ssh_copy_id", {
+      await withHostKeyTrust(sanitizedHost, form.port, () => invoke("ssh_copy_id", {
         host: sanitizedHost,
         port: form.port,
         username: credential.username.trim(),
         password: copyIdPassword,
-        publicKeyContent: key.publicKeyContent.trim(),
-      });
+        publicKeyContent,
+      }), confirmHostKey);
       setCopyIdStatus("success");
       setCopyIdPassword("");
     } catch (e) {
       setCopyIdStatus("error");
-      setCopyIdError(String(e));
+      setCopyIdError(describeHostKeyError(e, t));
     }
   };
 
@@ -216,7 +220,14 @@ export function HostEditor() {
     const errs: ValidationErrors = {};
     if (!sanitizedForm.label) errs.label = t("hostEditor.validation.labelRequired");
     if (!sanitizedForm.host) errs.host = t("hostEditor.validation.hostRequired");
+    else if (!isValidHost(sanitizedForm.host)) errs.host = t("hostEditor.validation.hostInvalid");
     if ((sanitizedForm.port ?? 0) < 1 || (sanitizedForm.port ?? 0) > 65535) errs.port = t("hostEditor.validation.portInvalid");
+    // Telnet não usa credencial no editor (seção oculta), então não bloqueia por ela.
+    const selectedCredential = isTelnet ? undefined : credentials.find((c) => c.id === sanitizedForm.credentialId);
+    if (selectedCredential && !isValidUsername(selectedCredential.username.trim(), sanitizedForm.protocol)) {
+      errs.credential = t("hostEditor.validation.usernameInvalid");
+      setOpenSections((prev) => new Set(prev).add("authentication"));
+    }
     setErrors(errs);
     return Object.keys(errs).length === 0;
   };
@@ -326,6 +337,9 @@ export function HostEditor() {
             onToggle={toggleSection}
           >
             <div className="flex flex-col gap-3 mt-1">
+              {errors.credential && (
+                <p className="text-xs text-[var(--danger)]" role="alert">{errors.credential}</p>
+              )}
               {isTelnet ? (
                 <div className="rounded-lg border border-dashed border-[var(--border)] bg-[var(--bg-primary)] px-4 py-4 text-sm text-[var(--text-muted)]">
                   {t("hostEditor.telnet.authenticationHint")}
@@ -797,6 +811,20 @@ export function HostEditor() {
                 })}
               </div>
             )}
+          </div>
+        )}
+      </Modal>
+      <Modal open={!!hostKeyPrompt} onClose={() => hostKeyPrompt && answerHostKey(hostKeyPrompt, false)} title={t("terminal.hostKey.unknownTitle")} size="sm">
+        {hostKeyPrompt && (
+          <div className="space-y-3 text-sm">
+            <p>{t("terminal.hostKey.unknownDescription", { host: hostKeyPrompt.host, port: hostKeyPrompt.port })}</p>
+            <p className="text-xs text-[var(--text-muted)]">{t("terminal.hostKey.fingerprintLabel")}</p>
+            <code className="block break-all rounded bg-[var(--bg-primary)] p-2 text-xs">{hostKeyPrompt.fingerprint}</code>
+            <p className="text-xs text-[var(--text-muted)]">{t("terminal.hostKey.warning")}</p>
+            <div className="flex justify-end gap-2">
+              <Button variant="secondary" onClick={() => answerHostKey(hostKeyPrompt, false)}>{t("terminal.hostKey.reject")}</Button>
+              <Button onClick={() => answerHostKey(hostKeyPrompt, true)}>{t("terminal.hostKey.trustAndConnect")}</Button>
+            </div>
           </div>
         )}
       </Modal>

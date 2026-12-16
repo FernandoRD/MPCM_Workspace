@@ -14,7 +14,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
 use crate::ssh_common::{
-    build_ssh_config, load_known_hosts, trim_optional_owned, trim_owned, KnownHostsHandler,
+    build_ssh_config, host_key_rejection_error, read_known_hosts, trim_optional_owned, trim_owned,
+    CapturedRejection, HostKeyRejection, KnownHostsHandler,
 };
 use crate::AppState;
 
@@ -221,17 +222,18 @@ fn connection_error(
     port: u16,
     context: String,
     error: impl std::fmt::Display,
-    unknown_fingerprint: &Arc<std::sync::Mutex<Option<String>>>,
+    rejection: &CapturedRejection,
 ) -> String {
-    match unknown_fingerprint.lock() {
-        Ok(captured) => match captured.as_deref() {
-            Some(fingerprint) => {
-                log::warn!("sftp: host desconhecido requer confirmação ({context})");
-                unknown_host_key_error(host, port, fingerprint)
-            }
-            None => log_error(context, error),
-        },
-        Err(_) => log_error(context, error),
+    match rejection.lock().ok().and_then(|captured| captured.clone()) {
+        Some(HostKeyRejection::Unknown(fingerprint)) => {
+            log::warn!("sftp: host desconhecido requer confirmação ({context})");
+            unknown_host_key_error(host, port, &fingerprint)
+        }
+        Some(HostKeyRejection::Mismatch(_)) => {
+            log::warn!("sftp: host key divergente ({context})");
+            host_key_rejection_error(rejection).unwrap_or_else(|| log_error(context, error))
+        }
+        None => log_error(context, error),
     }
 }
 
@@ -327,7 +329,7 @@ pub async fn sftp_connect(
         .map_err(|e| e.to_string())?
         .data_dir
         .clone();
-    let known_hosts_map = load_known_hosts(&data_dir);
+    let known_hosts_map = read_known_hosts(&data_dir)?;
     let known_hosts = Arc::new(std::sync::Mutex::new(known_hosts_map));
 
     let preset = ssh_compat_preset.as_deref().unwrap_or("modern");
@@ -376,7 +378,7 @@ pub async fn sftp_connect(
 
         log::info!("sftp: conectando ao jump host {jump_context}");
 
-        let unknown_jump_fingerprint = Arc::new(std::sync::Mutex::new(None));
+        let unknown_jump_fingerprint = CapturedRejection::default();
         let mut jump_session = client::connect(
             config.clone(),
             format!("{}:{}", jhost, jport),
@@ -430,7 +432,7 @@ pub async fn sftp_connect(
         );
 
         // Conecta o SSH do alvo através do túnel
-        let unknown_target_fingerprint = Arc::new(std::sync::Mutex::new(None));
+        let unknown_target_fingerprint = CapturedRejection::default();
         let target_session = client::connect_stream(
             config.clone(),
             channel.into_stream(),
@@ -457,7 +459,7 @@ pub async fn sftp_connect(
         log::info!(
             "sftp: conectando diretamente ao host session={session_id} target={host}:{port}"
         );
-        let unknown_target_fingerprint = Arc::new(std::sync::Mutex::new(None));
+        let unknown_target_fingerprint = CapturedRejection::default();
         let s = client::connect(
             config.clone(),
             format!("{}:{}", host, port),

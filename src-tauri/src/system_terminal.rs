@@ -88,14 +88,10 @@ fn detect_terminal() -> Option<TerminalEmulator> {
             exec_flag: vec!["--".to_string()],
         });
     }
+    // Sem `wt`: o cliente (ssh/telnet) é iniciado diretamente num console novo.
     Some(TerminalEmulator {
-        name: "cmd".to_string(),
-        exec_flag: vec![
-            "/c".to_string(),
-            "start".to_string(),
-            "cmd".to_string(),
-            "/k".to_string(),
-        ],
+        name: "console".to_string(),
+        exec_flag: vec![],
     })
 }
 
@@ -186,35 +182,120 @@ fn normalize_private_key(content: &str, passphrase: Option<&str>) -> Result<Stri
 
 // ─── Arquivo de chave temporário ─────────────────────────────────────────────
 
-fn temp_key_dir() -> PathBuf {
+/// Diretório legado (compartilhado em /tmp no Unix); só é limpo, nunca escrito.
+fn legacy_temp_key_dir() -> PathBuf {
     std::env::temp_dir().join("ssh_vault_keys")
 }
 
+/// Unix: `$XDG_RUNTIME_DIR/mpcm-ssh-keys` ou `<data_dir>/mpcm-workspace/ssh-keys`,
+/// ambos em área privada do usuário (nunca no /tmp compartilhado).
+#[cfg(unix)]
+fn temp_key_dir() -> Option<PathBuf> {
+    dirs::runtime_dir()
+        .map(|dir| dir.join("mpcm-ssh-keys"))
+        .or_else(|| dirs::data_dir().map(|dir| dir.join("mpcm-workspace").join("ssh-keys")))
+}
+
+/// Windows: %TEMP% já é por usuário.
+#[cfg(not(unix))]
+fn temp_key_dir() -> Option<PathBuf> {
+    Some(legacy_temp_key_dir())
+}
+
+/// Cria (se preciso) e verifica o diretório de chaves: diretório real, não symlink, modo 0700.
+#[cfg(unix)]
+fn ensure_private_dir(dir: &Path) -> io::Result<fs::Metadata> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() || meta.permissions().mode() & 0o777 != 0o700 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "diretório de chaves temporárias inseguro (symlink, não-diretório ou modo diferente de 0700)",
+        ));
+    }
+    Ok(meta)
+}
+
 fn write_temp_key(content: &str) -> io::Result<PathBuf> {
-    let dir = temp_key_dir();
+    use std::io::Write;
+
+    let dir = temp_key_dir()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "diretório de dados indisponível"))?;
+    #[cfg(unix)]
+    let dir_meta = ensure_private_dir(&dir)?;
+    #[cfg(not(unix))]
     fs::create_dir_all(&dir)?;
 
-    let id = uuid::Uuid::new_v4().to_string();
-    let path = dir.join(format!("key_{id}"));
+    let path = dir.join(format!("key_{}", uuid::Uuid::new_v4()));
 
-    fs::write(&path, content)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&path)?;
 
+    // Dono do diretório deve ser o usuário atual (= dono do arquivo que acabamos de criar)
+    // antes de qualquer byte da chave ser gravado.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::MetadataExt;
+        if file.metadata()?.uid() != dir_meta.uid() {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "diretório de chaves temporárias pertence a outro usuário",
+            ));
+        }
+    }
+
+    if let Err(error) = file.write_all(content.as_bytes()).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&path);
+        return Err(error);
     }
 
     Ok(path)
 }
 
-pub fn cleanup_old_temp_keys() {
-    let dir = temp_key_dir();
-    if let Ok(entries) = fs::read_dir(&dir) {
+/// Remove arquivos `key_*` de um diretório sem seguir symlinks.
+fn remove_key_files(dir: &Path) {
+    let is_real_dir = fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir());
+    if !is_real_dir {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
-            let _ = fs::remove_file(entry.path());
+            let is_key_file = entry.file_name().to_string_lossy().starts_with("key_")
+                && entry.file_type().is_ok_and(|kind| kind.is_file());
+            if is_key_file {
+                let _ = fs::remove_file(entry.path());
+            }
         }
     }
+}
+
+pub fn cleanup_old_temp_keys() {
+    if let Some(dir) = temp_key_dir() {
+        remove_key_files(&dir);
+    }
+    remove_key_files(&legacy_temp_key_dir());
+}
+
+/// shortcut: o ssh roda desacoplado num terminal externo e não há como saber quando
+/// ele leu a chave; removemos após um atraso fixo (a chave é lida na autenticação,
+/// logo após o connect). Se o usuário demorar mais que isso num prompt anterior
+/// (ex.: confirmação de host key), a autenticação por chave falha. Se virar problema,
+/// trocar por um ssh-agent efêmero. A limpeza no boot continua como rede de segurança.
+const TEMP_KEY_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn schedule_temp_key_removal(path: PathBuf) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(TEMP_KEY_TTL).await;
+        let _ = fs::remove_file(&path);
+    });
 }
 
 // ─── Construção do comando SSH / Telnet ───────────────────────────────────────
@@ -250,6 +331,8 @@ fn build_connection_command(
     } else {
         format!("{username}@{host}")
     };
+    // `--` encerra as opções: nada depois dele é interpretado como flag pelo ssh.
+    cmd.push("--".to_string());
     cmd.push(target);
 
     cmd
@@ -304,7 +387,7 @@ fn build_terminal_applescript(cmd: &[String]) -> String {
     )
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn spawn_in_terminal(terminal: &TerminalEmulator, cmd: &[String]) -> io::Result<()> {
     let mut all_args: Vec<&str> = terminal.exec_flag.iter().map(String::as_str).collect();
     all_args.extend(cmd.iter().map(String::as_str));
@@ -317,6 +400,153 @@ fn spawn_in_terminal(terminal: &TerminalEmulator, cmd: &[String]) -> io::Result<
         .spawn()?;
 
     Ok(())
+}
+
+#[cfg(windows)]
+fn spawn_in_terminal(terminal: &TerminalEmulator, cmd: &[String]) -> io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+
+    if terminal.name == "wt" {
+        // Args separados; `;` (separador do wt) já é rejeitado pela validação de host/usuário.
+        Command::new("wt")
+            .args(&terminal.exec_flag)
+            .args(cmd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        return Ok(());
+    }
+
+    if cmd.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "comando vazio"));
+    }
+    // `cmd /k` mantém o console aberto após o ssh/telnet sair (erros e alertas de host key
+    // continuam visíveis). O comando vai numa variável lida por `!MPCM_CMD!` com expansão
+    // atrasada (/v:on): ela ocorre depois que o cmd já reconheceu `& | < > ^ ( )` e `%VAR%`,
+    // e o valor expandido não é reprocessado, então operadores, `%` e `!` nele são literais.
+    // /d ignora o AutoRun do registro, que poderia alterar o ambiente antes do comando.
+    // stdio herdado de propósito: num app GUI os handles são nulos e o processo usa o
+    // console novo; Stdio::null() deixaria o ssh sem teclado.
+    // O 1º token fica `ssh`/`telnet` (sem caminho); a resolução segura vem do PATH do filho,
+    // que recebe o diretório absoluto do executável na frente.
+    let path_var = std::env::var("PATH").unwrap_or_default();
+    let child_path = path_with_exe_dir(&cmd[0], &path_var, ';', "exe");
+    // Diretório seguro (existente) + NoDefaultCurrentDirectoryInExePath evitam binary planting.
+    let safe_dir = dirs::home_dir()
+        .filter(|d| d.is_dir())
+        .or_else(|| {
+            std::env::var_os("SystemRoot")
+                .map(|r| PathBuf::from(r).join("System32"))
+                .filter(|d| d.is_dir())
+        });
+    // Caminho absoluto: com PATH do filho alterado, a std buscaria cmd.exe nele antes do System32.
+    let cmd_exe = cmd_exe_path(std::env::var_os("SystemRoot"));
+    let launched = if cmd_exe.is_file() {
+        let mut launcher = Command::new(&cmd_exe);
+        launcher
+            .args(["/d", "/v:on", "/k", "!MPCM_CMD!"])
+            .env("MPCM_CMD", build_windows_command_line(cmd))
+            .env("NoDefaultCurrentDirectoryInExePath", "1")
+            .creation_flags(CREATE_NEW_CONSOLE);
+        if let Some(p) = &child_path {
+            launcher.env("PATH", p);
+        }
+        if let Some(dir) = &safe_dir {
+            launcher.current_dir(dir);
+        }
+        launcher.spawn().map(|_| ())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{} não encontrado", cmd_exe.display()),
+        ))
+    };
+    match launched {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // Cobre só falha de CreateProcess (AppLocker/SRP/cmd ausente). DisableCMD não falha o
+            // spawn (o cmd abre e recusa o prompt): exige `wt` ou uso fora do terminal externo.
+            // Sem cmd /k, o console fecha quando o programa termina.
+            log::warn!("system_terminal: cmd.exe indisponível ({error}); abrindo o programa direto");
+            let program = resolve_exe_in_path(&cmd[0], &path_var, ';', "exe").ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("{}.exe não encontrado em nenhum diretório absoluto do PATH", cmd[0]),
+                )
+            })?;
+            let mut direct = Command::new(program);
+            direct.args(&cmd[1..]).creation_flags(CREATE_NEW_CONSOLE);
+            if let Some(p) = &child_path {
+                direct.env("PATH", p);
+            }
+            if let Some(dir) = &safe_dir {
+                direct.current_dir(dir);
+            }
+            direct.spawn()?;
+            Ok(())
+        }
+    }
+}
+
+/// `%SystemRoot%\System32\cmd.exe` (fallback `C:\Windows`); nunca depende do PATH.
+#[cfg(any(windows, test))]
+fn cmd_exe_path(system_root: Option<std::ffi::OsString>) -> PathBuf {
+    let root = system_root
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| "C:\\Windows".into());
+    PathBuf::from(root).join("System32").join("cmd.exe")
+}
+
+/// Procura `name.ext` em diretórios absolutos de `path_var`; relativos/vazios são ignorados.
+#[cfg(any(windows, test))]
+fn resolve_exe_in_path(name: &str, path_var: &str, sep: char, ext: &str) -> Option<PathBuf> {
+    path_var.split(sep).map(PathBuf::from).filter(|d| d.is_absolute()).find_map(|d| {
+        let p = d.join(name).with_extension(ext);
+        p.is_file().then_some(p)
+    })
+}
+
+/// PATH do filho com o diretório absoluto de `name.ext` na frente; `None` se não achar.
+#[cfg(any(windows, test))]
+fn path_with_exe_dir(name: &str, path_var: &str, sep: char, ext: &str) -> Option<String> {
+    let exe = resolve_exe_in_path(name, path_var, sep, ext)?;
+    Some(format!("{}{sep}{path_var}", exe.parent()?.display()))
+}
+
+/// Junta os argumentos numa linha que o CRT do Windows (CommandLineToArgvW) separa de volta
+/// nos mesmos argumentos; ex.: caminho da chave com espaços fica entre aspas.
+#[cfg(any(windows, test))]
+fn build_windows_command_line(cmd: &[String]) -> String {
+    cmd.iter()
+        .map(|arg| quote_windows_arg(arg))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(any(windows, test))]
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains(|c: char| matches!(c, ' ' | '\t' | '"')) {
+        return arg.to_string();
+    }
+    let mut quoted = String::from("\"");
+    let mut backslashes = 0;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+            continue;
+        }
+        // Barras antes de `"` são dobradas e a própria `"` é escapada.
+        let count = if ch == '"' { backslashes * 2 + 1 } else { backslashes };
+        quoted.extend(std::iter::repeat('\\').take(count));
+        quoted.push(ch);
+        backslashes = 0;
+    }
+    // Barras finais são dobradas para não escaparem a aspa de fechamento.
+    quoted.extend(std::iter::repeat('\\').take(backslashes * 2));
+    quoted.push('"');
+    quoted
 }
 
 #[cfg(target_os = "macos")]
@@ -348,6 +578,8 @@ pub fn ssh_launch_system_terminal(
 ) -> Result<SystemTerminalLaunchResult, String> {
     let host = host.trim().to_string();
     let username = username.trim().to_string();
+    crate::remote_target::validate_host(&host)?;
+    crate::remote_target::validate_username(&username)?;
 
     let private_key_content = private_key_content.map(Zeroizing::new);
     let private_key_passphrase = private_key_passphrase.map(Zeroizing::new);
@@ -395,8 +627,15 @@ pub fn ssh_launch_system_terminal(
         .collect::<Vec<_>>()
         .join(" ");
 
-    spawn_in_terminal(&terminal, &cmd)
-        .map_err(|e| format!("Falha ao abrir {}: {e}", terminal.name))?;
+    let spawned = spawn_in_terminal(&terminal, &cmd);
+    if let Some(path) = temp_key_path {
+        if spawned.is_ok() {
+            schedule_temp_key_removal(path);
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    spawned.map_err(|e| format!("Falha ao abrir {}: {e}", terminal.name))?;
 
     Ok(SystemTerminalLaunchResult {
         terminal: terminal.name,
@@ -408,8 +647,63 @@ pub fn ssh_launch_system_terminal(
 mod tests {
     use super::{
         build_connection_command, build_posix_shell_command, build_terminal_applescript,
-        quote_posix_shell_arg,
+        build_windows_command_line, path_with_exe_dir, quote_posix_shell_arg, resolve_exe_in_path,
     };
+
+    #[test]
+    fn cmd_exe_path_uses_system_root_or_fallback() {
+        let sys32 = |r: &str| std::path::PathBuf::from(r).join("System32").join("cmd.exe");
+        assert_eq!(super::cmd_exe_path(None), sys32("C:\\Windows"));
+        assert_eq!(super::cmd_exe_path(Some("".into())), sys32("C:\\Windows"));
+        assert_eq!(super::cmd_exe_path(Some("D:\\WIN".into())), sys32("D:\\WIN"));
+    }
+
+    #[test]
+    fn resolve_exe_in_path_skips_relative_dirs_and_finds_absolute() {
+        let tmp = std::env::temp_dir().join(format!("mpcm-path-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("ssh.exe"), b"").unwrap();
+        let path = format!(".:{}", tmp.display());
+        assert_eq!(resolve_exe_in_path("ssh", &path, ':', "exe"), Some(tmp.join("ssh.exe")));
+        assert_eq!(resolve_exe_in_path("telnet", &path, ':', "exe"), None);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn child_path_prefixes_exe_dir_and_first_token_stays_bare() {
+        let tmp = std::env::temp_dir().join(format!("mpcm-path2-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("ssh.exe"), b"").unwrap();
+        let path = format!("/other:{}", tmp.display());
+        assert_eq!(
+            path_with_exe_dir("ssh", &path, ':', "exe"),
+            Some(format!("{}:{path}", tmp.display()))
+        );
+        assert_eq!(path_with_exe_dir("telnet", &path, ':', "exe"), None);
+        let cmd = build_connection_command("ssh", "h", 22, "u", "password", None);
+        assert!(build_windows_command_line(&cmd).starts_with("ssh "));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn windows_command_line_quotes_only_when_needed() {
+        let key = std::path::Path::new(r"C:\Users\John Doe\AppData\Local\Temp\mpcm\key_1");
+        let cmd =
+            build_connection_command("ssh", "fe80::1%eth0", 2222, "u", "privateKey", Some(key));
+        assert_eq!(
+            build_windows_command_line(&cmd),
+            r#"ssh -p 2222 -i "C:\Users\John Doe\AppData\Local\Temp\mpcm\key_1" -- u@fe80::1%eth0"#
+        );
+    }
+
+    #[test]
+    fn windows_command_line_escapes_quotes_and_backslashes() {
+        let args = [r"", r#"a"b"#, r"c d\", r#"e\"f g"#, r"x\y"].map(String::from);
+        assert_eq!(
+            build_windows_command_line(&args),
+            r#""" "a\"b" "c d\\" "e\\\"f g" x\y"#
+        );
+    }
 
     #[test]
     fn posix_quotes_normal_and_empty_arguments() {
@@ -461,8 +755,51 @@ mod tests {
 
         assert_eq!(
             build_posix_shell_command(&cmd),
-            "'ssh' 'first.last@2001:db8::1'"
+            "'ssh' '--' 'first.last@2001:db8::1'"
         );
+    }
+
+    #[test]
+    fn ssh_target_comes_last_after_double_dash() {
+        let key = std::path::Path::new("/k/key_1");
+        let cmd = build_connection_command("ssh", "h", 2222, "u", "privateKey", Some(key));
+        assert_eq!(cmd, ["ssh", "-p", "2222", "-i", "/k/key_1", "--", "u@h"]);
+
+        let telnet = build_connection_command("telnet", "h", 23, "", "password", None);
+        assert_eq!(telnet, ["telnet", "h", "23"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_rejects_loose_permissions_and_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("mpcm-test-{}", uuid::Uuid::new_v4()));
+        let dir = base.join("keys");
+        assert!(super::ensure_private_dir(&dir).is_ok());
+        let mode = std::fs::symlink_metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(super::ensure_private_dir(&dir).is_err());
+
+        let link = base.join("link");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(super::ensure_private_dir(&link).is_err());
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_key_is_created_0600_with_content() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = super::write_temp_key("secret").unwrap();
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "secret");
+        assert!(!path.starts_with(super::legacy_temp_key_dir()));
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

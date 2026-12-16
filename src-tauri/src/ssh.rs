@@ -22,8 +22,8 @@ use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 
 use crate::ssh_common::{
-    build_ssh_config, format_host_key, load_known_hosts, save_known_hosts,
-    trim_optional_owned, trim_owned, KnownHostsHandler,
+    build_ssh_config, format_host_key, read_known_hosts, save_known_hosts,
+    host_key_rejection_error, trim_optional_owned, trim_owned, CapturedRejection, KnownHostsHandler,
 };
 
 // ─── Eventos emitidos ao frontend ─────────────────────────────────────────────
@@ -160,7 +160,7 @@ pub fn ssh_list_known_hosts(
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<Vec<KnownHostEntry>, String> {
     let data_dir = state.storage.lock().map_err(|e| e.to_string())?.data_dir.clone();
-    let mut entries = load_known_hosts(&data_dir)
+    let mut entries = read_known_hosts(&data_dir)?
         .into_iter()
         .map(|(host_key, fingerprint)| KnownHostEntry {
             host_key,
@@ -190,15 +190,14 @@ pub fn ssh_set_known_host(
     }
 
     let data_dir = state.storage.lock().map_err(|e| e.to_string())?.data_dir.clone();
-    let mut known_hosts = load_known_hosts(&data_dir);
+    let mut known_hosts = read_known_hosts(&data_dir)?;
 
     if let Some(previous_host_key) = previous_host_key.filter(|value| value != &host_key) {
         known_hosts.remove(&previous_host_key);
     }
 
     known_hosts.insert(host_key, fingerprint);
-    save_known_hosts(&data_dir, &known_hosts);
-    Ok(())
+    save_known_hosts(&data_dir, &known_hosts)
 }
 
 #[tauri::command]
@@ -212,10 +211,9 @@ pub fn ssh_delete_known_host(
     }
 
     let data_dir = state.storage.lock().map_err(|e| e.to_string())?.data_dir.clone();
-    let mut known_hosts = load_known_hosts(&data_dir);
+    let mut known_hosts = read_known_hosts(&data_dir)?;
     known_hosts.remove(&host_key);
-    save_known_hosts(&data_dir, &known_hosts);
-    Ok(())
+    save_known_hosts(&data_dir, &known_hosts)
 }
 
 /// Armazena explicitamente a fingerprint de um host nos known_hosts.
@@ -229,10 +227,9 @@ pub fn ssh_trust_host(
 ) -> Result<(), String> {
     let host = trim_owned(host);
     let data_dir = state.storage.lock().map_err(|e| e.to_string())?.data_dir.clone();
-    let mut known_hosts = load_known_hosts(&data_dir);
+    let mut known_hosts = read_known_hosts(&data_dir)?;
     known_hosts.insert(format_host_key(&host, port), fingerprint);
-    save_known_hosts(&data_dir, &known_hosts);
-    Ok(())
+    save_known_hosts(&data_dir, &known_hosts)
 }
 
 #[tauri::command]
@@ -247,7 +244,7 @@ pub async fn ssh_health_check(
     let timeout_duration = Duration::from_millis(timeout_ms.unwrap_or(4000));
     let host_key = format_host_key(&host, port);
     let data_dir = state.storage.lock().map_err(|e| e.to_string())?.data_dir.clone();
-    let known_hosts = load_known_hosts(&data_dir);
+    let known_hosts = read_known_hosts(&data_dir)?;
     let stored_fingerprint = known_hosts.get(&host_key).cloned();
 
     let started = std::time::Instant::now();
@@ -407,7 +404,7 @@ pub async fn ssh_connect(
     let config = build_ssh_config(preset, keepalive, timeout);
 
     let data_dir = state.storage.lock().map_err(|e| e.to_string())?.data_dir.clone();
-    let known_hosts_map = load_known_hosts(&data_dir);
+    let known_hosts_map = read_known_hosts(&data_dir)?;
 
     // Antes de conectar: se o host não está nos known_hosts, busca a fingerprint
     // e retorna um erro especial para o frontend pedir confirmação ao usuário.
@@ -426,15 +423,20 @@ pub async fn ssh_connect(
     }
 
     let known_hosts = Arc::new(std::sync::Mutex::new(known_hosts_map));
+    let rejection = CapturedRejection::default();
 
     let addr = format!("{}:{}", host, port);
     let mut session = client::connect(
         config,
         addr,
-        KnownHostsHandler::new(&host, port, known_hosts.clone()),
+        KnownHostsHandler::new_strict(&host, port, known_hosts, rejection.clone()),
     )
     .await
-    .map_err(|e| ssh_log_error(format!("ssh: erro ao conectar ({connect_context})"), e))?;
+    .map_err(|e| {
+        host_key_rejection_error(&rejection).unwrap_or_else(|| {
+            ssh_log_error(format!("ssh: erro ao conectar ({connect_context})"), e)
+        })
+    })?;
 
     // Zeroiza credenciais sensíveis ao sair de escopo
     let password = password.map(Zeroizing::new);
@@ -524,13 +526,6 @@ pub async fn ssh_connect(
         );
         return Err("Autenticação falhou".into());
     }
-
-    // Persiste known_hosts atualizados após autenticação bem-sucedida
-    save_known_hosts(
-        &data_dir,
-        &*known_hosts.lock().map_err(|e| e.to_string())?,
-    );
-    log::info!("ssh: known_hosts persistido {connect_context}");
 
     let mut channel = session
         .channel_open_session()
@@ -729,7 +724,7 @@ pub async fn ssh_copy_id(
     let password = Zeroizing::new(password);
 
     let data_dir = state.storage.lock().map_err(|e| e.to_string())?.data_dir.clone();
-    let known_hosts_map = load_known_hosts(&data_dir);
+    let known_hosts_map = read_known_hosts(&data_dir)?;
 
     // Rejeita host desconhecido — o usuário deve confirmar a fingerprint primeiro
     let host_key_id = format_host_key(&host, port);
@@ -743,14 +738,17 @@ pub async fn ssh_copy_id(
     let config = Arc::new(client::Config::default());
     let addr = format!("{}:{}", host, port);
     let known_hosts = Arc::new(std::sync::Mutex::new(known_hosts_map));
+    let rejection = CapturedRejection::default();
 
     let mut session = client::connect(
         config,
         addr,
-        KnownHostsHandler::new(&host, port, known_hosts),
+        KnownHostsHandler::new_strict(&host, port, known_hosts, rejection.clone()),
     )
     .await
-    .map_err(|e| format!("Erro ao conectar: {e}"))?;
+    .map_err(|e| {
+        host_key_rejection_error(&rejection).unwrap_or_else(|| format!("Erro ao conectar: {e}"))
+    })?;
 
     let ok = session
         .authenticate_password(&username, password.as_str())
@@ -1106,8 +1104,11 @@ pub async fn ssh_exec(
         (host, credential, ssh_key, settings, rendered)
     };
 
+    // Mesmo trim de `ssh_trust_host`, para o retry após confiar achar a chave gravada.
     let host_name = host["host"]
         .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
         .ok_or_else(|| "Host salvo sem endereço válido.".to_string())?
         .to_string();
     let port = host["port"].as_u64().unwrap_or(22) as u16;
@@ -1154,13 +1155,17 @@ pub async fn ssh_exec(
     let config = build_ssh_config(preset, keepalive_interval, connection_timeout);
 
     let data_dir = state.storage.lock().map_err(|e| e.to_string())?.data_dir.clone();
-    let known_hosts_map = load_known_hosts(&data_dir);
-    let known_hosts = Arc::new(std::sync::Mutex::new(known_hosts_map));
+    let known_hosts = Arc::new(std::sync::Mutex::new(read_known_hosts(&data_dir)?));
+    let rejection = CapturedRejection::default();
 
     let addr = format!("{}:{}", host_name, port);
-    let mut session = client::connect(config, addr, KnownHostsHandler::new(&host_name, port, known_hosts.clone()))
-        .await
-        .map_err(|e| e.to_string())?;
+    let mut session = client::connect(
+        config,
+        addr,
+        KnownHostsHandler::new_strict(&host_name, port, known_hosts, rejection.clone()),
+    )
+    .await
+    .map_err(|e| host_key_rejection_error(&rejection).unwrap_or_else(|| e.to_string()))?;
 
     let ok = authenticate_session(
         &mut session,
@@ -1175,7 +1180,6 @@ pub async fn ssh_exec(
     if !ok {
         return Err("Autenticação falhou. Verifique as credenciais.".into());
     }
-    save_known_hosts(&data_dir, &*known_hosts.lock().map_err(|e| e.to_string())?);
 
     let mut channel = session.channel_open_session().await.map_err(|e| e.to_string())?;
     let start = std::time::Instant::now();
@@ -1260,13 +1264,17 @@ pub async fn ssh_start_tunnel(
     let config = build_ssh_config(preset, keepalive_interval.unwrap_or(0), connection_timeout.unwrap_or(30));
 
     let data_dir = state.storage.lock().map_err(|e| e.to_string())?.data_dir.clone();
-    let known_hosts_map = load_known_hosts(&data_dir);
-    let known_hosts = Arc::new(std::sync::Mutex::new(known_hosts_map));
+    let known_hosts = Arc::new(std::sync::Mutex::new(read_known_hosts(&data_dir)?));
+    let rejection = CapturedRejection::default();
 
     let addr = format!("{}:{}", host, port);
-    let mut session = client::connect(config, addr, KnownHostsHandler::new(&host, port, known_hosts.clone()))
-        .await
-        .map_err(|e| e.to_string())?;
+    let mut session = client::connect(
+        config,
+        addr,
+        KnownHostsHandler::new_strict(&host, port, known_hosts, rejection.clone()),
+    )
+    .await
+    .map_err(|e| host_key_rejection_error(&rejection).unwrap_or_else(|| e.to_string()))?;
 
     let ok = authenticate_session(
         &mut session,
@@ -1281,7 +1289,6 @@ pub async fn ssh_start_tunnel(
     if !ok {
         return Err("Autenticação falhou. Verifique as credenciais.".into());
     }
-    save_known_hosts(&data_dir, &*known_hosts.lock().map_err(|e| e.to_string())?);
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 

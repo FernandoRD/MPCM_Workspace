@@ -280,26 +280,23 @@ fn launch_vnc_client(
     password_is_set: bool,
     options: &VncConnectOptions,
 ) -> Result<LaunchOutcome, String> {
+    let host = host.trim();
+    crate::remote_target::validate_host(host)?;
     let preferred_linux_client = options.preferred_linux_client();
 
     cfg_if! {
         if #[cfg(target_os = "windows")] {
             let uri = build_vnc_uri(host, port);
-            let args = vec![
-                "/C".to_string(),
-                "start".to_string(),
-                "".to_string(),
-                uri.clone(),
-            ];
 
-            let _ = spawn_with_args("cmd", &args)
+            // ShellExecuteExW via opener: abre o handler de `vnc://` sem passar por cmd.exe.
+            tauri_plugin_opener::open_url(&uri, None::<&str>)
                 .map_err(|e| format!("Falha ao abrir o cliente VNC associado no Windows: {e}"))?;
 
             Ok(LaunchOutcome {
                 child: None,
-                launcher_name: "start".to_string(),
-                executable: "cmd".to_string(),
-                arguments_preview: preview_command("cmd", &args),
+                launcher_name: "shell".to_string(),
+                executable: "ShellExecute".to_string(),
+                arguments_preview: uri,
                 password_handled: false,
                 credential_mode: "cliente externo".to_string(),
                 message: if password_is_set {

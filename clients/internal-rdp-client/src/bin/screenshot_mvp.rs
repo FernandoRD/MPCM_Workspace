@@ -15,7 +15,11 @@ use ironrdp::session::ActiveStage;
 const HELP: &str = "\
 USAGE:
   cargo run --manifest-path clients/internal-rdp-client/Cargo.toml --bin screenshot_mvp -- \\
-    --host <HOST> --username <USERNAME> --password <PASSWORD> [--port <PORT>] [--output <PNG>] [--domain <DOMAIN>] [--settings-file <JSON|SSHVAULT>] [--width <PX>] [--height <PX>] [--color-depth <15|16|24|32>] [--no-lossy]
+    --host <HOST> --username <USERNAME> (--password-stdin | --password <PASSWORD>) [--port <PORT>] [--output <PNG>] [--domain <DOMAIN>] [--settings-file <JSON|SSHVAULT>] [--width <PX>] [--height <PX>] [--color-depth <15|16|24|32>] [--no-lossy]
+
+PASSWORD:
+  --password-stdin            Read the password from the first stdin line (trailing \\n or \\r\\n removed).
+  --password <PASSWORD>       Manual debugging only: the password is visible in the process list.
 
 SETTINGS FILE:
   --settings-file <PATH>      Load width, height, and internal-client visual preferences
@@ -122,7 +126,11 @@ fn parse_args() -> anyhow::Result<Action> {
             "--host" => host = Some(next_value(&mut args, "--host")?),
             "--port" => port = next_value(&mut args, "--port")?.parse().context("invalid --port value")?,
             "--username" | "-u" => username = Some(next_value(&mut args, "--username")?),
+            // Debug manual apenas: a senha fica visível no argv; o launcher usa --password-stdin.
             "--password" | "-p" => password = Some(next_value(&mut args, "--password")?),
+            "--password-stdin" => {
+                password = Some(internal_rdp_client::mvp_runtime::read_password_line(std::io::stdin().lock())?)
+            }
             "--output" | "-o" => output = PathBuf::from(next_value(&mut args, "--output")?),
             "--domain" | "-d" => domain = Some(next_value(&mut args, "--domain")?),
             "--settings-file" => settings_file = Some(PathBuf::from(next_value(&mut args, "--settings-file")?)),
@@ -148,7 +156,7 @@ fn parse_args() -> anyhow::Result<Action> {
         host: host.context("missing --host")?,
         port,
         username: username.context("missing --username")?,
-        password: password.context("missing --password")?,
+        password: password.context("missing --password or --password-stdin")?,
         output,
         domain,
         settings_file,

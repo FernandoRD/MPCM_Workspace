@@ -28,7 +28,8 @@ import {
   parseCsvHostImport,
 } from "@/lib/csvHostImport";
 import { cn } from "@/lib/utils";
-import { applyPortableStateTransaction } from "@/lib/portableStatePersistence";
+import { applyPortableStateTransaction, localVaultLoadFailed } from "@/lib/portableStatePersistence";
+import { endSync, tryBeginSync } from "@/lib/sync";
 
 interface ToastState {
   type: "success" | "error" | "info";
@@ -125,6 +126,16 @@ export function CsvImportPage() {
 
   const handleApplyImport = async () => {
     if (!preview || !plan) return;
+    // Stores vazias por falha de carga: o apply (DELETE + reinserção) apagaria dados locais.
+    if (localVaultLoadFailed()) {
+      showToast("error", t("common.localVaultLoadFailed"));
+      return;
+    }
+    // Trava compartilhada com push/pull: um pull concorrente não pode sobrescrever o import.
+    if (!tryBeginSync()) {
+      showToast("error", t("sync.errors.syncInProgress"));
+      return;
+    }
 
     setLoading("apply");
     try {
@@ -157,6 +168,7 @@ export function CsvImportPage() {
     } catch (error) {
       showToast("error", String(error));
     } finally {
+      endSync();
       setLoading(null);
     }
   };
@@ -600,5 +612,7 @@ function formatRowError(
   if (code === "missingLabel") {
     return t("csvImport.errors.missingLabel");
   }
+  if (code === "invalidHost") return t("csvImport.errors.invalidHost", { value: value || "—" });
+  if (code === "invalidUsername") return t("csvImport.errors.invalidUsername", { value: value || "—" });
   return t("csvImport.errors.missingHost");
 }

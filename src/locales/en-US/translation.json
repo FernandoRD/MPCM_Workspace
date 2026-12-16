@@ -298,7 +298,9 @@
       "labelRequired": "Name is required",
       "hostRequired": "Host is required",
       "portInvalid": "Port must be between 1 and 65535",
-      "usernameRequired": "Username is required"
+      "usernameRequired": "Username is required",
+      "hostInvalid": "Invalid host. Use only letters, digits, '.', '-', '_', ':', '%' and brackets, not starting with '-' (max. 253 characters)",
+      "usernameInvalid": "The selected credential's username is invalid for this protocol (it must not start with '-' or contain spaces, control characters or shell symbols; for RDP only ';' and control characters are forbidden)"
     }
   },
   "protocols": {
@@ -409,7 +411,9 @@
       "duplicateIdInFile": "The id {{value}} appears more than once in the file.",
       "duplicateIdentityInFile": "More than one row points to the same destination: {{value}}.",
       "missingLabel": "label is required.",
-      "missingHost": "host is required."
+      "missingHost": "host is required.",
+      "invalidHost": "Invalid host: {{value}}. Use only letters, digits, '.', '-', '_', ':', '%' and brackets, not starting with '-'.",
+      "invalidUsername": "Invalid username: {{value}}. It must not start with '-' or contain spaces, control characters or shell symbols."
     }
   },
   "terminal": {
@@ -435,7 +439,9 @@
       "fingerprintLabel": "Fingerprint (SHA-256)",
       "warning": "If you cannot verify this fingerprint with the server administrator, reject the connection.",
       "reject": "Reject",
-      "trustAndConnect": "Trust and connect"
+      "trustAndConnect": "Trust and connect",
+      "cancelled": "Connection cancelled: the host key was not trusted.",
+      "mismatch": "The host key differs from the stored one. The connection was blocked for safety; verify the server before removing the old entry."
     }
   },
   "sftp": {
@@ -540,7 +546,7 @@
       },
       "certificateModes": {
         "ignore": "Ignore certificate warnings",
-        "strict": "Validate certificate"
+        "strict": "Verify certificate (trust on first use)"
       },
       "internalClient": {
         "title": "RDP session visual preferences",
@@ -670,7 +676,17 @@
       "s3Missing": "S3 is not configured.",
       "webdavMissing": "WebDAV is not configured.",
       "customUrlMissing": "Custom endpoint URL is not configured.",
-      "providerMissing": "No sync provider configured."
+      "providerMissing": "No sync provider configured.",
+      "localVaultLoadFailed": "Sync blocked: hosts, credentials, SSH keys, or settings failed to load from the local database. Use “Try reloading” in the banner at the top and check the logs before pushing or importing, so no data is erased.",
+      "remoteNotFound": "The sync file does not exist at the remote destination (HTTP 404, vault.json missing from the Gist, or empty content). Check the configured destination or push from the source device.",
+      "restoredDuringSync": "A backup was restored during the operation; please run the sync again.",
+      "syncInProgress": "A sync is already in progress. Wait for it to finish and try again.",
+      "gistNotFoundOnPush": "The configured Gist was not found (HTTP 404): it may have been deleted or the token cannot access it. Check the Gist ID, or clear it and save to create a new Gist."
+    },
+    "overwriteRemote": {
+      "title": "Overwrite remote?",
+      "description": "The current sync file at the remote destination could not be read (error below). If you continue, the current remote content will be replaced with this device's data, including deletions recorded by other devices that have not been imported yet. This cannot be undone.",
+      "confirm": "Overwrite remote"
     },
     "masterPasswordPushPrompt": "Enter the master password to encrypt credentials before uploading.",
     "masterPasswordPullPrompt": "Enter the master password to decrypt credentials received from remote.",
@@ -752,7 +768,11 @@
       "blockedNeedsSessionPassword": "Automatic sync is blocked. Run a manual sync and enter the master password in this session.",
       "errorWithMessage": "Automatic sync error: {{error}}",
       "nextSyncIn": "Next sync in {{minutes}} min",
-      "nextSyncNow": "Syncing soon..."
+      "nextSyncNow": "Syncing soon...",
+      "remoteNewer": "Automatic sync paused: the remote file changed since this device last synced (or has not been read here yet). Import from remote or push manually to confirm which version should win.",
+      "emptyVaultNeedsManualPush": "Automatic sync does not push an empty vault. If you removed everything on purpose, use “Push to Remote” to publish the full deletion manually.",
+      "pausedLoadError": "Automatic sync paused: hosts, credentials, SSH keys, or settings failed to load from the local database. Use “Try reloading” in the banner at the top and check the logs.",
+      "pausedAfterRestore": "Automatic sync paused: a backup was restored. Push or import manually to choose which version wins."
     }
   },
   "backup": {
@@ -772,6 +792,7 @@
       "protocolBreakdown": "SSH: {{ssh}} • Telnet: {{telnet}} • RDP: {{rdp}} • VNC: {{vnc}}"
     },
     "import": {
+      "blockedLoadError": "Import blocked: hosts, credentials, SSH keys, or settings failed to load from the local database. Use “Try reloading” in the banner at the top and check the logs before restoring, so no data is erased.",
       "title": "Import Backup",
       "description": "Restores hosts, protocols, and settings from a .sshvault file",
       "button": "Select file...",
@@ -1058,7 +1079,8 @@
     "yes": "Yes",
     "no": "No",
     "confirmDelete": "Are you sure you want to delete \"{{name}}\"?",
-    "noResults": "No results found"
+    "noResults": "No results found",
+    "localVaultLoadFailed": "Operation blocked: hosts, credentials, SSH keys, or settings failed to load from the local database. Use “Try reloading” in the banner at the top and check the logs before importing or syncing, so no data is erased."
   },
   "notifications": {
     "terminalConnected": "Connected: {{host}}",
@@ -1182,5 +1204,13 @@
       "disconnected": "Session closed",
       "error": "Launch error"
     }
+  },
+  "localLoadError": {
+    "message": "Some local data could not be loaded. To prevent data loss, settings changes will not be saved and sync, backup, and import are blocked. Restarting the app may not fix this; check the logs.",
+    "retry": "Try reloading",
+    "resetSettings": "Reset settings",
+    "resetSettingsTitle": "Reset settings?",
+    "resetSettingsDescription": "The saved settings could not be read. Resetting writes the default values over them, and these return to defaults: theme, language, terminal, SSH, RDP, and VNC settings, groups, snippets, tunnels, workspaces, sync destination and credentials, and the master password configuration. Hosts, credentials, and SSH keys are not changed. This cannot be undone. Afterwards, configure the sync destination and use “Import from Remote” BEFORE any push, to recover what was stored there instead of overwriting it.",
+    "resetSettingsConfirm": "Reset"
   }
 }

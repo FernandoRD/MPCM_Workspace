@@ -7,6 +7,8 @@ import { logFrontendError } from "@/lib/logger";
 interface SshKeysStore {
   sshKeys: SshKey[];
   initialized: boolean;
+  /** true se o último init falhou: a lista vazia não reflete o banco e não pode ser publicada. */
+  loadError: boolean;
   init: () => Promise<void>;
   addSshKey: (data: Omit<SshKey, "id" | "createdAt" | "updatedAt">) => string;
   updateSshKey: (id: string, data: Partial<Omit<SshKey, "id" | "createdAt" | "updatedAt">>) => void;
@@ -17,14 +19,15 @@ interface SshKeysStore {
 export const useSshKeysStore = create<SshKeysStore>()((set, get) => ({
   sshKeys: [],
   initialized: false,
+  loadError: false,
 
   init: async () => {
     try {
       const sshKeys = await invoke<SshKey[]>("db_get_ssh_keys");
-      set({ sshKeys, initialized: true });
+      set({ sshKeys, initialized: true, loadError: false });
     } catch (e) {
       logFrontendError("sshKeys.init", "Falha ao inicializar sshKeys store", e);
-      set({ initialized: true });
+      set({ initialized: true, loadError: true });
     }
   },
 

@@ -18,7 +18,7 @@ const ACTIVE_READ_TIMEOUT_MS: u64 = 2;
 const HELP: &str = "\
 USAGE:
   cargo run --manifest-path clients/internal-rdp-client/Cargo.toml --bin viewer_mvp -- \\
-    --host <HOST> --username <USERNAME> --password <PASSWORD> [--port <PORT>] [--domain <DOMAIN>] [--settings-file <JSON|SSHVAULT>] [--fullscreen|--windowed] [--width <PX>] [--height <PX>] [--color-depth <15|16|24|32>] [--no-lossy] [--monitor <SPEC>...]
+    --host <HOST> --username <USERNAME> (--password-stdin | --password <PASSWORD>) [--port <PORT>] [--domain <DOMAIN>] [--settings-file <JSON|SSHVAULT>] [--fullscreen|--windowed] [--width <PX>] [--height <PX>] [--color-depth <15|16|24|32>] [--no-lossy] [--monitor <SPEC>...]
 
 MONITOR (multimon mode):
   --monitor <left,top,width,height,primary,scale>
@@ -27,6 +27,10 @@ MONITOR (multimon mode):
                               and renders bounding-box desktop slices. Example:
                                 --monitor 0,0,1920,1080,true,100
                                 --monitor 1920,0,1920,1080,false,100
+
+PASSWORD:
+  --password-stdin            Read the password from the first stdin line (trailing \\n or \\r\\n removed).
+  --password <PASSWORD>       Manual debugging only: the password is visible in the process list.
 
 SETTINGS FILE:
   --settings-file <PATH>      Load width, height, and internal-client visual preferences
@@ -137,7 +141,11 @@ fn parse_args() -> anyhow::Result<Action> {
             "--host" => host = Some(next_value(&mut args, "--host")?),
             "--port" => port = next_value(&mut args, "--port")?.parse().context("invalid --port value")?,
             "--username" | "-u" => username = Some(next_value(&mut args, "--username")?),
+            // Debug manual apenas: a senha fica visível no argv; o launcher usa --password-stdin.
             "--password" | "-p" => password = Some(next_value(&mut args, "--password")?),
+            "--password-stdin" => {
+                password = Some(internal_rdp_client::mvp_runtime::read_password_line(std::io::stdin().lock())?)
+            }
             "--domain" | "-d" => domain = Some(next_value(&mut args, "--domain")?),
             "--settings-file" => settings_file = Some(PathBuf::from(next_value(&mut args, "--settings-file")?)),
             "--fullscreen" => fullscreen_override = Some(true),
@@ -168,7 +176,7 @@ fn parse_args() -> anyhow::Result<Action> {
         host: host.context("missing --host")?,
         port,
         username: username.context("missing --username")?,
-        password: password.context("missing --password")?,
+        password: password.context("missing --password or --password-stdin")?,
         domain,
         settings_file,
         fullscreen_override,

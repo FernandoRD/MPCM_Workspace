@@ -448,6 +448,29 @@ mod tests {
     }
 }
 
+/// Lê a senha da primeira linha de `reader`, removendo apenas o terminador `\n` ou `\r\n`.
+pub fn read_password_line(mut reader: impl std::io::BufRead) -> anyhow::Result<String> {
+    let mut line = String::new();
+    reader.read_line(&mut line).context("failed to read password from stdin")?;
+    if let Some(stripped) = line.strip_suffix('\n') {
+        line.truncate(stripped.strip_suffix('\r').unwrap_or(stripped).len());
+    }
+    Ok(line)
+}
+
+#[cfg(test)]
+mod password_stdin_tests {
+    use super::read_password_line;
+
+    #[test]
+    fn strips_only_line_terminator() {
+        assert_eq!(read_password_line(&b" p@ss word \r\nrest"[..]).unwrap(), " p@ss word ");
+        assert_eq!(read_password_line(&b"secret\n"[..]).unwrap(), "secret");
+        assert_eq!(read_password_line(&b"secret"[..]).unwrap(), "secret");
+        assert_eq!(read_password_line(&b""[..]).unwrap(), "");
+    }
+}
+
 fn tls_upgrade(
     stream: TcpStream,
     server_name: String,
@@ -457,7 +480,11 @@ fn tls_upgrade(
         .with_custom_certificate_verifier(std::sync::Arc::new(danger::NoCertificateVerification))
         .with_no_client_auth();
 
-    config.key_log = std::sync::Arc::new(rustls::KeyLogFile::new());
+    // KeyLogFile exporta segredos TLS se SSLKEYLOGFILE estiver definido; só em builds de debug.
+    #[cfg(debug_assertions)]
+    {
+        config.key_log = std::sync::Arc::new(rustls::KeyLogFile::new());
+    }
     config.resumption = rustls::client::Resumption::disabled();
 
     let config = std::sync::Arc::new(config);
@@ -496,6 +523,8 @@ mod danger {
     use tokio_rustls::rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
     use tokio_rustls::rustls::{pki_types, DigitallySignedStruct, Error, SignatureScheme};
 
+    // shortcut: aceita qualquer certificado do servidor (sem pin por host), deixando o viewer
+    // experimental exposto a MITM; implementar TOFU com pin por host antes de promover o viewer.
     #[derive(Debug)]
     pub(super) struct NoCertificateVerification;
 
@@ -531,8 +560,6 @@ mod danger {
 
         fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
             vec![
-                SignatureScheme::RSA_PKCS1_SHA1,
-                SignatureScheme::ECDSA_SHA1_Legacy,
                 SignatureScheme::RSA_PKCS1_SHA256,
                 SignatureScheme::ECDSA_NISTP256_SHA256,
                 SignatureScheme::RSA_PKCS1_SHA384,

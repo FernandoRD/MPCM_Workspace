@@ -8,6 +8,8 @@ import { v4 as uuidv4 } from "uuid";
 interface HostsStore {
   hosts: HostEntry[];
   initialized: boolean;
+  /** true se o último init falhou: a lista vazia não reflete o banco e não pode ser publicada. */
+  loadError: boolean;
   init: () => Promise<void>;
   addHost: (host: Omit<HostEntry, "id" | "createdAt" | "updatedAt" | "tags">) => HostEntry;
   updateHost: (id: string, data: Partial<HostEntry>) => void;
@@ -21,6 +23,7 @@ interface HostsStore {
 export const useHostsStore = create<HostsStore>()((set, get) => ({
   hosts: [],
   initialized: false,
+  loadError: false,
 
   init: async () => {
     try {
@@ -38,7 +41,7 @@ export const useHostsStore = create<HostsStore>()((set, get) => ({
                 await invoke("db_save_host", { host });
               }
               localStorage.removeItem("ssh-vault-hosts");
-              set({ hosts: legacyHosts, initialized: true });
+              set({ hosts: legacyHosts, initialized: true, loadError: false });
               return;
             }
           } catch {
@@ -47,10 +50,10 @@ export const useHostsStore = create<HostsStore>()((set, get) => ({
         }
       }
 
-      set({ hosts, initialized: true });
+      set({ hosts, initialized: true, loadError: false });
     } catch (e) {
       logFrontendError("hosts.init", "Falha ao inicializar hosts store", e);
-      set({ initialized: true });
+      set({ initialized: true, loadError: true });
     }
   },
 
