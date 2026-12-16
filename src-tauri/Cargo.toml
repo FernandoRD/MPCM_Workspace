@@ -1,6 +1,6 @@
 [package]
 name = "ssh-vault"
-version = "0.5.3"
+version = "0.5.4"
 description = "SSH Vault — Gerenciador de conexões SSH com sincronização remota"
 authors = ["SSH Vault"]
 edition = "2021"
