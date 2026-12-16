@@ -42,33 +42,33 @@ Binário atual:
 - `src/bin/screenshot_mvp.rs`
 - `src/bin/viewer_mvp.rs`
 
-Execução:
+Execução (a senha vai por stdin; `--password <PASSWORD>` no argv existe só para depuração manual, pois fica visível em `ps`):
 
 ```bash
-cargo run --manifest-path clients/internal-rdp-client/Cargo.toml --bin screenshot_mvp -- \
+printf '%s\n' "$PW" | cargo run --manifest-path clients/internal-rdp-client/Cargo.toml --bin screenshot_mvp -- \
   --host <HOST> \
   --username <USERNAME> \
-  --password <PASSWORD> \
+  --password-stdin \
   --output clients/internal-rdp-client/out/screenshot.png
 ```
 
 Viewer local:
 
 ```bash
-cargo run --manifest-path clients/internal-rdp-client/Cargo.toml --bin viewer_mvp -- \
+printf '%s\n' "$PW" | cargo run --manifest-path clients/internal-rdp-client/Cargo.toml --bin viewer_mvp -- \
   --host <HOST> \
   --username <USERNAME> \
-  --password <PASSWORD> \
+  --password-stdin \
   --fullscreen
 ```
 
 Atalho via `package.json` na raiz do projeto:
 
 ```bash
-npm run rdp:viewer -- \
+printf '%s\n' "$PW" | npm run rdp:viewer -- \
   --host <HOST> \
   --username <USERNAME> \
-  --password <PASSWORD>
+  --password-stdin
 ```
 
 Opções úteis para desempenho:
@@ -92,10 +92,10 @@ e uma textura por monitor, alimentadas pelos recortes correspondentes do desktop
 Para uma execução otimizada e menor, use o perfil release:
 
 ```bash
-cargo run --release --manifest-path clients/internal-rdp-client/Cargo.toml --bin viewer_mvp -- \
+printf '%s\n' "$PW" | cargo run --release --manifest-path clients/internal-rdp-client/Cargo.toml --bin viewer_mvp -- \
   --host <HOST> \
   --username <USERNAME> \
-  --password <PASSWORD>
+  --password-stdin
 ```
 
 O perfil release aplica Thin LTO, um codegen unit e remoção de símbolos de debug, mantendo
@@ -223,30 +223,30 @@ de sessão equivalentes.
 ```bash
 mkdir -p clients/internal-rdp-client/out
 
-cargo run --manifest-path clients/internal-rdp-client/Cargo.toml --bin screenshot_mvp -- \
+printf '%s\n' "$PW" | cargo run --manifest-path clients/internal-rdp-client/Cargo.toml --bin screenshot_mvp -- \
   --host <HOST> \
   --username <USERNAME> \
-  --password <PASSWORD> \
+  --password-stdin \
   --output clients/internal-rdp-client/out/screenshot.png
 ```
 
 Atalho via `package.json` na raiz do projeto:
 
 ```bash
-npm run rdp:screenshot -- \
+printf '%s\n' "$PW" | npm run rdp:screenshot -- \
   --host <HOST> \
   --username <USERNAME> \
-  --password <PASSWORD> \
+  --password-stdin \
   --output clients/internal-rdp-client/out/screenshot.png
 ```
 
 ## Como abrir o viewer local
 
 ```bash
-cargo run --manifest-path clients/internal-rdp-client/Cargo.toml --bin viewer_mvp -- \
+printf '%s\n' "$PW" | cargo run --manifest-path clients/internal-rdp-client/Cargo.toml --bin viewer_mvp -- \
   --host <HOST> \
   --username <USERNAME> \
-  --password <PASSWORD>
+  --password-stdin
 ```
 
 ## Próximos passos sugeridos

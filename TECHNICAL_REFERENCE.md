@@ -104,11 +104,16 @@ src/
     backup.ts
     csvHostImport.ts
     health.ts
+    hostKeyTrust.ts
     hostSearch.ts
     i18n.ts
+    inputSanitizers.ts
     logger.ts
+    masterPasswordSession.ts
     notifications.ts
     portableState.ts
+    portableStatePersistence.ts
+    portableStateSchema.ts
     productivity.ts
     secrets.ts
     sessionLauncher.ts
@@ -163,6 +168,7 @@ src-tauri/
     lib.rs
     rate_limit.rs
     rdp.rs
+    remote_target.rs
     sftp.rs
     session_bootstrap.rs
     ssh.rs
@@ -463,6 +469,10 @@ Arquivo-base: [lib.rs](src-tauri/src/lib.rs)
 - `ssh_delete_known_host`
 - `ssh_health_check`
 
+### Terminal do sistema
+
+- `ssh_launch_system_terminal`
+
 ### Telnet
 
 - `telnet_connect`
@@ -476,6 +486,9 @@ Arquivo-base: [lib.rs](src-tauri/src/lib.rs)
 - `rdp_connect`
 - `rdp_disconnect`
 - `rdp_session_exists`
+- `rdp_launch_internal_viewer`
+
+O host é validado por `remote_target::validate_host` em RDP, VNC e terminal do sistema; o usuário é validado por `validate_username` somente no terminal do sistema. No RDP o usuário passa por `validate_rdp_target` (sem caractere de controle nem `;`; espaços permitidos). O VNC não usa usuário. Tudo isso ocorre antes de qualquer argv ou linha do `.rdp`. Erros de host key em SSH/SFTP seguem o contrato descrito na seção 10.
 
 ### SSH config
 
@@ -522,6 +535,7 @@ Arquivo-base: [lib.rs](src-tauri/src/lib.rs)
 - `db_add_connection_log`
 - `db_get_connection_logs`
 - `db_clear_connection_logs`
+- `db_apply_portable_state`
 
 ### Sync remoto
 
@@ -563,13 +577,18 @@ Hosts removidos são propagados por `deletedHosts`, um mapa `hostId -> ISO date`
 
 Observações:
 
-- `push` envia snapshot local atual
-- `push` manual tenta inferir tombstones quando o host ainda existe no remoto e já não existe localmente
-- `pull` importa/mescla conteúdo remoto nas stores locais
+- `push` envia snapshot local atual; quando o remoto não existe, o backend devolve `SYNC_REMOTE_NOT_FOUND` e o frontend trata como remoto vazio
+- `push` manual sobre remoto que mudou desde o último estado visto pede confirmação no modal "Sobrescrever remoto"
+- `push` manual tenta inferir tombstones quando o host ainda existe no remoto e já não existe localmente; no merge, tombstones só nascem de remoção explícita
+- `pull` importa/mescla conteúdo remoto nas stores locais por `updatedAt`; campos ausentes no remoto mantêm o valor local. Não altera destino nem credenciais de sync, nem `certificateMode` (o restore de backup ainda importa o destino)
 - `autoSync` só faz push em background
+- Estado local de "último remoto visto" (`mpcm.sync.lastSeenRemote`, `localStorage`): hash SHA-256 do destino, `syncedAt` do remoto e hash de conteúdo local (`localSyncContentHash`, que exclui `sync` e `certificateMode`). Gravado após push/pull; trocar o destino o invalida
+- Trava única `tryBeginSync`/`endSync` ([sync.ts](src/lib/sync.ts)) compartilhada por push, pull, auto-sync, restore de backup e import CSV
+- Contador de geração (`lastSeenRemoteGeneration`/`clearLastSeenRemote`): defesa adicional caso o restore ocorra fora da trava (restore e CSV já tomam `tryBeginSync`); restaurar um backup durante um sync em andamento aborta a operação (`SyncRestoredDuringOperationError`) e impede gravar `lastSeen`; após o restore, o auto-sync fica pausado até um push/pull manual
 - `autoSync` não executa push inicial quando `lastSyncAt` ainda está vazio; uma instalação nova precisa de uma primeira ação manual para definir se deve importar ou enviar dados
 - `autoSync` fica bloqueado se nenhuma senha mestra estiver configurada
 - segredos cifrados dependem da senha mestra informada no fluxo manual
+- erros de `loadError` nas stores bloqueiam push, pull, auto-sync e restore
 - quando o sync de credenciais está ativo, a senha mestra validada no sync manual fica apenas em memória da sessão via [masterPasswordSession.ts](src/lib/masterPasswordSession.ts) e pode ser reutilizada pelo auto-sync para gerar `encryptedSecrets`
 
 ### Backup
@@ -622,6 +641,27 @@ Hosts `RDP` também ficam fora desse escopo.
 
 Arquivo principal: [ssh.rs](src-tauri/src/ssh.rs)
 
+Verificação estrita de host key: `ssh_connect`, `ssh_copy_id`, `ssh_exec`, `ssh_start_tunnel` e o SFTP rejeitam hosts desconhecidos ou alterados. Contrato de erro:
+
+- `HOST_KEY_UNKNOWN:<fingerprint>`: host ainda não está no inventário
+- `HOST_KEY_MISMATCH:<fingerprint recebida>`: fingerprint difere da armazenada
+- `SFTP_HOST_KEY_UNKNOWN:{json}`: variante do SFTP para host desconhecido, com payload JSON
+
+No frontend, [hostKeyTrust.ts](src/lib/hostKeyTrust.ts) atende `ssh_copy_id`, túneis e execução remota (fila de prompts; a operação é repetida após o aceite via `withHostKeyTrust`). `TerminalPane` e `SftpPage` têm diálogos próprios; todos os caminhos terminam em `ssh_trust_host`, que grava a fingerprint. `known_hosts.json` é gravado de forma atômica e um JSON corrompido falha fechado (a conexão é recusada, sem recriar o inventário).
+
+### Validação de alvos remotos
+
+[remote_target.rs](src-tauri/src/remote_target.rs) expõe `validate_host` e `validate_username` (host: lista de caracteres permitidos; usuário: lista de caracteres proibidos; no RDP o usuário aceita espaço e `\`). Rejeitam `-` inicial, caracteres de controle e metacaracteres de shell; `%` só é aceito como zone id IPv6. O host tem no máximo 253 caracteres e o usuário vazio é aceito. O espelho no frontend (`isValidHost`/`isValidUsername` em [inputSanitizers.ts](src/lib/inputSanitizers.ts)) é usado no editor de host e no import CSV; a validação do backend continua sendo a fronteira real, pois valores chegam também por sync, backup e `ssh_config`.
+
+### Segredos fora do argv
+
+A senha RDP não aparece no argv: FreeRDP recebe `/from-stdin:force` e o viewer interno `--password-stdin` (uma linha; limite de 511 bytes; senhas com quebra de linha são recusadas). No Windows, o `mstsc` usa credencial `TERMSRV/<host>`. O padrão de certificado `strict` é mapeado para `/cert:tofu` e `authentication level:i:2` (rótulo "Verificar certificado (confiar no primeiro uso)"). Arquivos `.rdp` temporários usam nome UUID. Limitação: o viewer interno experimental não valida o certificado TLS do servidor (aceita qualquer certificado, sem pin por host); `certificateMode` não se aplica a ele.
+
+### Falha de carga local e banco
+
+- Cada store (`hosts`, `credentials`, `sshKeys`, `settings`) expõe `loadError`. Enquanto estiver ativo, ficam bloqueados: gravação de settings, sync, backup, import CSV e exclusão de host. O banner global em [AppLayout.tsx](src/components/Layout/AppLayout.tsx) oferece "Tentar recarregar" e "Redefinir configurações".
+- Se o SQLCipher não abre o `vault.db` (chave errada), o backend não apaga o arquivo: renomeia `vault.db`, `-wal` e `-shm` para `.unreadable-<timestamp>` (com rollback em caso de falha parcial) e inicia com um vault vazio.
+
 ### Módulo compartilhado SSH/SFTP
 
 [ssh_common.rs](src-tauri/src/ssh_common.rs) centraliza o código compartilhado entre `ssh.rs` e `sftp.rs`:
@@ -659,11 +699,13 @@ Ao invés de abrir uma `WebviewWindow` com a aplicação React completa, o app d
 
 - Módulo Rust: [system_terminal.rs](src-tauri/src/system_terminal.rs)
 - Comando Tauri: `ssh_launch_system_terminal`
-- Emuladores detectados (Linux): `$TERMINAL` env, `gnome-terminal`, `konsole`, `xfce4-terminal`, `alacritty`, `wezterm`, `kitty`, `xterm`
+- Emuladores detectados (Linux): `$TERMINAL` env, `x-terminal-emulator`, `gnome-terminal`, `konsole`, `xfce4-terminal`, `alacritty`, `wezterm`, `kitty`, `xterm`, `uxterm`, `rxvt`
 - Emuladores detectados (macOS): `Terminal.app` via AppleScript
-- Emuladores detectados (Windows): `wt` (Windows Terminal) ou `cmd`
+- Emuladores detectados (Windows): `wt` (Windows Terminal) ou console novo (`cmd.exe /k`)
 - Chaves privadas: decodificadas via `russh_keys`, re-serializadas para o formato nativo OpenSSH (`-----BEGIN OPENSSH PRIVATE KEY-----`) antes de gravar o arquivo temporário — resolve o erro `error in libcrypto: unsupported` de versões mais antigas do cliente OpenSSH
-- Arquivos temporários de chave: `$TMPDIR/ssh_vault_keys/key_<uuid>`, permissão `0600`, limpos na próxima inicialização do app via `cleanup_old_temp_keys()`
+- Alvo: host/usuário validados por `remote_target`; o `ssh` recebe `--` antes do alvo
+- Windows: sem `cmd /c start`; usa `cmd.exe` absoluto com `/d /v:on /k !MPCM_CMD!`, `PATH` do processo filho com o diretório do `ssh` resolvido e fallback para execução direta
+- Arquivos temporários de chave: Unix: diretório `0700` (`$XDG_RUNTIME_DIR/mpcm-ssh-keys` ou `<data_dir>/mpcm-workspace/ssh-keys`); Windows: `%TEMP%\ssh_vault_keys` (sem modo `0700`); arquivo `0600` criado com `create_new`, removido após 120 s (TTL) e ao encerrar o app. Limitação: um prompt longo antes da autenticação (ex.: confirmação de host key ou senha) pode passar dos 120 s e a autenticação por chave falha. `cleanup_old_temp_keys()` também limpa o legado `/tmp/ssh_vault_keys` no Unix (só legado, nunca escrito)
 - Encerramento limpo por `exit` ou `Ctrl+D` emite `disconnected` e fecha a aba ou janela da sessão. Falhas usam `error` e mantêm a tela aberta para permitir reconexão.
 - Panes secundários em split fecham individualmente ao encerrar de forma limpa; a sessão principal só fecha quando o pane principal encerra ou quando não há outro pane aplicável.
 
@@ -703,7 +745,7 @@ Continuam usando `WebviewWindow` com a rota dedicada da sessão e o mecanismo de
 - Linux:
   `auto`, `xfreerdp`, `wlfreerdp`, `remmina` e `krdc`
 - Windows:
-  `mstsc`, com tentativa de pré-carregar credenciais via `cmdkey`
+  `mstsc`, com a senha gravada como credencial genérica `TERMSRV/<host>[:porta]` (keyring/`CredWriteW`)
 - macOS e outros ambientes:
   abertura do arquivo `.rdp` no app associado do sistema
 
@@ -755,7 +797,8 @@ Regras práticas:
 - Linux:
   `auto`, `TigerVNC`, `Remmina`, `KRDC`, `Vinagre` e `system`
 - Windows:
-  abertura via associação do esquema `vnc://`
+  abertura do esquema `vnc://` via opener (`ShellExecute`), sem passar por `cmd.exe`
+- Host validado por `remote_target::validate_host` antes de montar a URI/argumentos
 - macOS:
   abertura via `open vnc://...`
 
@@ -884,7 +927,10 @@ Regras da importação CSV:
 - Hook: [useAutoSync.ts](src/hooks/useAutoSync.ts)
 - UI: [Sync.tsx](src/pages/Sync.tsx)
 - Memória de sessão da senha mestra: [masterPasswordSession.ts](src/lib/masterPasswordSession.ts)
+- Roda apenas na janela `main` e espera as stores terminarem de carregar (sem `loadError`)
 - Dispara push periódico com base nas settings atuais, mas somente depois de existir `lastSyncAt`
+- Antes de enviar, lê o remoto: se o `syncedAt` difere do `lastSeen` o auto-sync pausa em vez de sobrescrever; se o hash de conteúdo local é igual ao do `lastSeen`, não envia. O motivo da pausa é exibido em [Sync.tsx](src/pages/Sync.tsx) (`useAutoSyncPauseStore`)
+- O auto-sync recusa push com vault local vazio e recria o remoto quando ele não existe mais.
 - Se `lastSyncAt` está vazio, o hook não faz push automático. Isso protege instalações novas contra sobrescrever um remoto existente com estado local vazio.
 - Se não há senha mestra configurada, o auto-sync fica bloqueado e a UI mostra o aviso correspondente.
 - Se `security.syncCredentials` está ativo, o auto-sync exige uma senha mestra já informada no sync manual da sessão atual para cifrar `encryptedSecrets`; sem ela, o disparo é ignorado e o usuário é notificado.
@@ -912,7 +958,10 @@ Decisão atual de produto:
 Estado atual desse laboratório:
 
 - conexão real com servidor RDP usando `IronRDP`
-- autenticação com usuário e senha
+- autenticação com usuário e senha; o launcher entrega a senha por `--password-stdin` (`--password` no argv é só para debug manual)
+- limitação: o viewer interno experimental não valida o certificado TLS do servidor (aceita qualquer certificado, sem pin por host); `certificateMode` não se aplica a ele
+- sem SHA1 na negociação TLS; `KeyLogFile` (`SSLKEYLOGFILE`) só em builds de debug
+- em desenvolvimento, `npm run rdp:prepare-bundle` gera o binário empacotado em `src-tauri/resources/internal-rdp-client` (o `tauri build` já executa)
 - viewer local em janela nativa com `winit` e renderização `wgpu`
 - screenshot remoto em `.png`
 - input de teclado e mouse, com encaminhamento imediato ao worker de rede
@@ -1101,7 +1150,7 @@ Arquivos principais:
 
 Estado atual:
 
-- versão de referência atual do app: `0.5.3`
+- versão de referência atual do app: `0.5.4`
 - `package.json` é a fonte principal da versão do app
 - `tauri.conf.json` lê a versão a partir de `../package.json`
 - o frontend lê a versão a partir de `package.json` via `appInfo.ts`

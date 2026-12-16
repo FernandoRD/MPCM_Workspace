@@ -6,7 +6,18 @@ Stack principal: `Tauri 2` + `Rust` + `React 19` + `TypeScript` + `Zustand` + `T
 
 ## Versão atual
 
-`0.5.3`
+`0.5.4`
+
+## Novidades da 0.5.4
+
+- O host passa por uma lista de caracteres permitidos e o usuário por uma lista de proibidos (no RDP o usuário aceita espaço e `\`) (`remote_target` no backend, `isValidHost`/`isValidUsername` no frontend) antes de virarem argumentos de processo no terminal do sistema, VNC e RDP; o editor de host e o import CSV aplicam a mesma regra
+- SSH, SFTP, túneis e `ssh_copy_id` exigem host key conhecida: hosts novos ou alterados pedem confirmação na UI antes de conectar
+- O terminal do sistema usa `--` antes do alvo, chave temporária em diretório privado (`0700` em Unix) e, no Windows, não depende mais de `cmd /c start`
+- RDP não passa mais a senha pelo argv (stdin no FreeRDP e no viewer interno; credencial `TERMSRV` no Windows); o padrão de certificado passou a confiar no primeiro uso ("Verificar certificado (confiar no primeiro uso)"; vale para FreeRDP e mstsc; o viewer interno experimental não valida certificado)
+- Sync mais seguro: `pull` não altera o destino de sync nem o modo de certificado RDP, o auto-sync só envia quando o conteúdo muda e uma trava única impede push/pull/restore/CSV simultâneos
+- Falha ao carregar o estado local bloqueia gravações sensíveis e mostra um banner com "Tentar recarregar" e "Redefinir configurações"
+- Chave errada no `vault.db` não apaga mais o banco: os arquivos são renomeados para `.unreadable-<ts>`
+- Em desenvolvimento, o binário empacotado do viewer RDP interno precisa de `npm run rdp:prepare-bundle` (o `tauri build` já executa esse passo)
 
 ## Novidades da 0.5.3
 
@@ -104,7 +115,7 @@ Stack principal: `Tauri 2` + `Rust` + `React 19` + `TypeScript` + `Zustand` + `T
 
 ## Novidades da 0.4.0
 
-- Modo "janela separada" para `SSH` e `Telnet` migrado de WebviewWindow para terminal do sistema: ao abrir em janela separada, o app detecta e lança o emulador de terminal instalado (`gnome-terminal`, `konsole`, `xfce4-terminal`, `alacritty`, `wezterm`, `kitty`, `xterm` no Linux; `Terminal.app` no macOS; `wt` ou `cmd` no Windows) com o comando `ssh` ou `telnet` correto
+- Modo "janela separada" para `SSH` e `Telnet` migrado de WebviewWindow para terminal do sistema: ao abrir em janela separada, o app detecta e lança o emulador de terminal instalado (`gnome-terminal`, `konsole`, `xfce4-terminal`, `alacritty`, `wezterm`, `kitty`, `xterm`, `uxterm`, `rxvt` no Linux; `Terminal.app` no macOS; `wt` ou console novo (`cmd.exe /k`) no Windows) com o comando `ssh` ou `telnet` correto
 - Chaves privadas exportadas para o terminal do sistema são convertidas automaticamente para o formato nativo OpenSSH (`-----BEGIN OPENSSH PRIVATE KEY-----`), resolvendo o erro `error in libcrypto: unsupported` que ocorria com chaves geradas no formato PKCS#8
 - Arquivos de chave temporários são escritos com permissão `0600` e limpos automaticamente na próxima inicialização do app
 - Diretório `experiments/` renomeado para `clients/` em todo o projeto (código, configs e documentação)
@@ -249,7 +260,9 @@ O cliente RDP interno está em [clients/internal-rdp-client/README.md](clients/i
 - O protocolo do host viaja no payload portátil e é restaurado em import, restore e sync
 - Preferências portáveis incluem idioma, tema, modo de cards do dashboard, comportamento de abertura do SFTP, terminal, SSH, RDP, VNC, grupos, produtividade e tombstones de hosts removidos
 - O `push` publica o snapshot local atual no provider
-- O `pull` importa/mescla o conteúdo remoto no estado local
+- O `pull` importa/mescla o conteúdo remoto no estado local, sem alterar o destino de sync, suas credenciais nem o `certificateMode` RDP (o restore de backup ainda importa o destino)
+- Merge por `updatedAt`; campos ausentes no remoto mantêm o valor local e tombstones só são criados por remoção explícita
+- Auto-sync roda só na janela principal, lê o remoto antes do push e só envia quando o conteúdo local mudou desde o último estado visto
 - Antes de hidratar o estado, sync e backup validam a estrutura, timestamps, identificadores, envelopes criptografados e limites do payload; segredos em texto claro são rejeitados
 - Na exportação, credenciais são reconstruídas somente com os metadados permitidos; isso também elimina campos sensíveis remanescentes de registros criados por versões antigas
 - A aplicação do estado portátil usa uma única transação SQLite: hosts, credenciais, chaves SSH e settings só substituem o estado local após o commit
@@ -272,6 +285,7 @@ src/
   hooks/
   lib/
     csvHostImport.ts
+    hostKeyTrust.ts
   locales/
   pages/
     CsvImportPage.tsx
@@ -287,6 +301,7 @@ src-tauri/
     crypto.rs
     database.rs
     rdp.rs
+    remote_target.rs
     sftp.rs
     ssh.rs
     ssh_config.rs
@@ -420,7 +435,7 @@ O workflow [.github/workflows/build.yml](.github/workflows/build.yml) compila o 
 
 Gatilhos:
 
-- **push de tag `v*`** (ex: `v0.5.3`): compila todas as plataformas e publica uma GitHub Release com os artefatos.
+- **push de tag `v*`** (ex: `v0.5.4`): compila todas as plataformas e publica uma GitHub Release com os artefatos.
 - **execução manual** (`workflow_dispatch`, na aba *Actions*): compila e disponibiliza os artefatos, sem criar Release.
 
 A cada release publicada, o workflow mantém apenas as **2 releases mais recentes** no GitHub — as anteriores são apagadas junto com suas tags.
